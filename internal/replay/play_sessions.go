@@ -24,13 +24,38 @@ type playProfileKey struct {
 	commanderKey string
 }
 
+type playFileKey struct {
+	profileKey playProfileKey
+	sourceFile string
+}
+
+type fileProfileSpan struct {
+	profileKey          playProfileKey
+	minTimestamp        string
+	maxTimestamp        string
+	clearSavedTimestamp string
+}
+
 type journalFileMeta struct {
-	firstTimestamp       string
-	minGameplayTimestamp string
-	prefix               string
-	part                 int
-	continuedPart        int
-	observedEnd          time.Time
+	firstTimestamp   string
+	lastTimestamp    string
+	prefix           string
+	nextRolloverFile string
+	spans            []fileProfileSpan
+	part             int
+	continuedPart    int
+	observedEnd      time.Time
+	inIngested       bool
+}
+
+func (meta *journalFileMeta) resolveObservedEnd() time.Time {
+	if meta.lastTimestamp != "" {
+		if parsedLast, valid := parseOptionalTime(meta.lastTimestamp); valid {
+			meta.observedEnd = laterTime(meta.observedEnd, parsedLast)
+		}
+		meta.lastTimestamp = ""
+	}
+	return meta.observedEnd
 }
 
 type careerStatAnchor struct {
@@ -78,16 +103,6 @@ func parseTimePlayed(rawJSON string) (int64, bool) {
 	return int64(math.Round(*payload.Exploration.TimePlayed)), true
 }
 
-func isRolloverPart(currentPrefix string, currentPart, currentContinuedPart int, candidatePrefix string, candidatePart int) bool {
-	if candidatePart <= 1 {
-		return false
-	}
-	if currentPrefix != "" && candidatePrefix == currentPrefix && candidatePart > currentPart {
-		return true
-	}
-	return currentContinuedPart > 0 && candidatePart == currentContinuedPart
-}
-
 // QueryPlaySessionsScoped reconstructs contiguous play sessions per commander
 // profile overlapping [startTimestamp, endTimestamp] for scope.
 func QueryPlaySessionsScoped(queryer db.Queryer, startTimestamp, endTimestamp string, scope ProfileScope) ([]PlaySession, error) {
@@ -126,11 +141,17 @@ func queryPlaySessionsByProfile(
 	scope ProfileScope,
 ) (map[playProfileKey][]PlaySession, error) {
 	scopeClause := playSessionScopeClause(queryer, scope, "")
-	markers, queryStart, boundsEnd, markerError := loadSessionMarkers(queryer, startTimestamp, endTimestamp, scope, scopeClause)
+	ingestedMetaByName, ingestedError := loadIngestedJournalMeta(queryer)
+	if ingestedError != nil {
+		return nil, ingestedError
+	}
+	markers, queryStart, boundsEnd, markerError := loadSessionMarkers(queryer, startTimestamp, endTimestamp, scope, scopeClause, ingestedMetaByName)
 	if markerError != nil {
 		return nil, markerError
 	}
-	fileMetaByName, truncatedCandidates, boundsError := loadFileBoundsAndTruncated(queryer, queryStart, boundsEnd, scopeClause)
+	fileMetaByName, minGameplayByFile, truncatedCandidates, boundsError := loadFileBoundsAndTruncated(
+		queryer, queryStart, boundsEnd, scope, ingestedMetaByName,
+	)
 	if boundsError != nil {
 		return nil, boundsError
 	}
@@ -142,16 +163,12 @@ func queryPlaySessionsByProfile(
 	}
 
 	draftsByProfile := make(map[playProfileKey][]*draftPlaySession, len(markersByProfile))
-	coveredFiles := make(map[string]bool)
+	coveredFiles := make(map[playFileKey]bool)
 	for profileKey, profileMarkers := range markersByProfile {
-		profileDrafts, buildError := buildProfileDraftSessions(queryer, profileKey, profileMarkers, fileMetaByName, coveredFiles)
-		if buildError != nil {
-			return nil, buildError
-		}
-		draftsByProfile[profileKey] = profileDrafts
+		draftsByProfile[profileKey] = buildProfileDraftSessions(profileKey, profileMarkers, fileMetaByName, minGameplayByFile, coveredFiles)
 	}
 	for _, candidate := range truncatedCandidates {
-		if !coveredFiles[candidate.sourceFile] {
+		if !coveredFiles[playFileKey{profileKey: candidate.profileKey, sourceFile: candidate.sourceFile}] {
 			draftsByProfile[candidate.profileKey] = append(draftsByProfile[candidate.profileKey], candidate)
 		}
 	}
@@ -161,6 +178,7 @@ func queryPlaySessionsByProfile(
 			return left.start.Compare(right.start)
 		})
 	}
+	extendRolloverObservedEnds(draftsByProfile, fileMetaByName)
 	if intervalError := populateIntervalObservedEnds(queryer, draftsByProfile, scopeClause); intervalError != nil {
 		return nil, intervalError
 	}

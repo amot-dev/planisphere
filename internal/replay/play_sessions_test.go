@@ -306,3 +306,4 @@ func TestPlaySessionsProfileIsolationAndCareerDuration(testingContext *testing.T
 		testingContext.Fatalf("AllEnabled summed session duration = %v (found=%v), want 1h30m2s", sumAll, sumFound)
 	}
 }
+
