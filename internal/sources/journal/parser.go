@@ -81,44 +81,119 @@ var (
 	utf8BOM      = []byte("\xef\xbb\xbf")
 )
 
-func peekJSONStringField(line, fieldKey []byte) string {
+func peekJSONStringBytes(line, fieldKey []byte) []byte {
 	remaining := bytes.TrimSpace(bytes.TrimPrefix(line, utf8BOM))
 	if len(remaining) == 0 || remaining[0] != '{' {
-		return ""
+		return nil
 	}
 	for {
 		fieldKeyIndex := bytes.Index(remaining, fieldKey)
 		if fieldKeyIndex < 0 {
-			return ""
+			return nil
 		}
 		afterKey := remaining[fieldKeyIndex+len(fieldKey):]
 		trimmed := bytes.TrimLeft(afterKey, " \t\r\n")
 		if len(trimmed) > 0 && trimmed[0] == ':' {
 			valueStart := bytes.TrimLeft(trimmed[1:], " \t\r\n")
 			if len(valueStart) == 0 || valueStart[0] != '"' {
-				return ""
+				return nil
 			}
 			valueBody := valueStart[1:]
 			quoteEnd := bytes.IndexByte(valueBody, '"')
 			if quoteEnd < 0 {
-				return ""
+				return nil
 			}
-			return string(valueBody[:quoteEnd])
+			if bytes.IndexByte(valueBody[:quoteEnd], '\\') < 0 {
+				return valueBody[:quoteEnd]
+			}
+			return nil
 		}
 		remaining = afterKey
 	}
 }
 
+func peekTimestampBytes(line []byte) []byte {
+	return peekJSONStringBytes(line, timestampKey)
+}
+
+func parseTwoDigits(tens, ones byte) (int, bool) {
+	if tens < '0' || tens > '9' || ones < '0' || ones > '9' {
+		return 0, false
+	}
+	return int(tens-'0')*10 + int(ones-'0'), true
+}
+
+func daysInMonth(year, month int) int {
+	if month == 2 {
+		if year%4 == 0 && (year%100 != 0 || year%400 == 0) {
+			return 29
+		}
+		return 28
+	}
+	if month == 4 || month == 6 || month == 9 || month == 11 {
+		return 30
+	}
+	return 31
+}
+
+func isCanonicalUTCISO(raw []byte) bool {
+	if len(raw) != 20 ||
+		raw[4] != '-' || raw[7] != '-' || raw[10] != 'T' ||
+		raw[13] != ':' || raw[16] != ':' || raw[19] != 'Z' {
+		return false
+	}
+	century, okCentury := parseTwoDigits(raw[0], raw[1])
+	yearTail, okYear := parseTwoDigits(raw[2], raw[3])
+	month, okMonth := parseTwoDigits(raw[5], raw[6])
+	day, okDay := parseTwoDigits(raw[8], raw[9])
+	hour, okHour := parseTwoDigits(raw[11], raw[12])
+	minute, okMinute := parseTwoDigits(raw[14], raw[15])
+	second, okSecond := parseTwoDigits(raw[17], raw[18])
+	if !(okCentury && okYear && okMonth && okDay && okHour && okMinute && okSecond) {
+		return false
+	}
+	return month >= 1 && month <= 12 &&
+		day >= 1 && day <= daysInMonth(century*100+yearTail, month) &&
+		hour <= 23 && minute <= 59 && second <= 59
+}
+
+func advanceCanonicalOrNormalizedTimestamp(current string, hasCurrent bool, line []byte) (string, bool) {
+	rawTimestamp := peekTimestampBytes(line)
+	if isCanonicalUTCISO(rawTimestamp) {
+		if !hasCurrent || string(rawTimestamp) > current {
+			return string(rawTimestamp), true
+		}
+		return current, false
+	}
+	if len(rawTimestamp) == 0 && bytes.IndexByte(line, '\\') < 0 {
+		return current, false
+	}
+	normalizedTimestamp, normalizeError := reference.NormalizeISO(PeekTimestamp(line))
+	if normalizeError != nil || (hasCurrent && normalizedTimestamp <= current) {
+		return current, false
+	}
+	return normalizedTimestamp, true
+}
+
 // PeekEventName extracts the "event" value from a journal line without a full
 // JSON decode. Returns "" when not found.
 func PeekEventName(line []byte) string {
-	return peekJSONStringField(line, eventKey)
+	return string(peekJSONStringBytes(line, eventKey))
 }
 
 // PeekTimestamp extracts the raw "timestamp" value from a journal line without
 // a full JSON decode. Returns "" when not found.
 func PeekTimestamp(line []byte) string {
-	return peekJSONStringField(line, timestampKey)
+	if rawTimestamp := peekTimestampBytes(line); rawTimestamp != nil {
+		return string(rawTimestamp)
+	}
+	var envelope struct {
+		Timestamp string `json:"timestamp"`
+	}
+	if bytes.IndexByte(line, '\\') >= 0 && json.Unmarshal(bytes.TrimPrefix(line, utf8BOM), &envelope) == nil {
+		return envelope.Timestamp
+	}
+	return ""
 }
 
 func optInt(intValue *int64) string {
@@ -280,17 +355,17 @@ func populateParsedEventDetails(parsedEvent *Event, eventType EventType, fields 
 // ParseLine parses a journal line. ok is false when the line is not a relevant
 // event (or is not valid JSON).
 func ParseLine(line []byte, sourceFile string) (parsedEvent Event, ok bool, parseError error) {
-	line = bytes.TrimSpace(bytes.TrimPrefix(line, []byte("\xef\xbb\xbf")))
+	line = bytes.TrimSpace(bytes.TrimPrefix(line, utf8BOM))
 	if len(line) == 0 || line[0] != '{' {
 		return Event{}, false, nil
 	}
-	peekedName := PeekEventName(line)
-	if _, knownEvent := ParseEventType(peekedName); !knownEvent {
+	peekedEvent := peekJSONStringBytes(line, eventKey)
+	if _, knownEvent := eventTypeByName[string(peekedEvent)]; !knownEvent {
 		return Event{}, false, nil
 	}
 	var fields commonFields
 	if unmarshalError := json.Unmarshal(line, &fields); unmarshalError != nil {
-		return Event{}, false, fmt.Errorf("decode %s: %w", peekedName, unmarshalError)
+		return Event{}, false, fmt.Errorf("decode %s: %w", peekedEvent, unmarshalError)
 	}
 	eventType, persistEvent := shouldPersistRelevantEvent(&fields)
 	if !persistEvent {

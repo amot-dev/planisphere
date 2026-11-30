@@ -38,8 +38,8 @@ func TestAppEventEnumAndSetOperations(testingContext *testing.T) {
 		testingContext.Fatalf("expected disjoint sets not to intersect")
 	}
 
-	combinedSet := firstSet.Union(secondSet)
-	expectedNames := []string{"ModesChanged", "SettingsChanged", "DatabaseSwitched"}
+	combinedSet := firstSet.Union(secondSet).Add(AppPlaySessionBoundsChanged)
+	expectedNames := []string{"ModesChanged", "SettingsChanged", "DatabaseSwitched", "PlaySessionBoundsChanged"}
 	if !slices.Equal(combinedSet.Names(), expectedNames) {
 		testingContext.Fatalf("combinedSet.Names() = %v, want %v", combinedSet.Names(), expectedNames)
 	}

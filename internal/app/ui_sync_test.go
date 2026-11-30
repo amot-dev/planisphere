@@ -86,7 +86,7 @@ func TestQuietHUDIngestSubscriptionAndLiveIngestStatus(testingContext *testing.T
 		testingContext.Fatalf("expected live HUD and revision fields to match full status: live=%+v full=%+v", liveStatus, fullStatus)
 	}
 
-	// Ambient persisted events (such as FSDTarget, Docked, StartJump, FSSDiscoveryScan) must not emit UITargetIngest or bump TelemetryRevision.
+	// Ambient persisted events (such as FSDTarget, Docked, StartJump, FSSDiscoveryScan) must not emit UITargetIngest or bump TelemetryRevision, while refreshing UITargetStats for PlaySessions.
 	revisionBeforeAmbient := testApp.timeRangeStats.TelemetryRevision()
 	ambientTargets := testApp.publishJournalBatch(
 		journal.NewEventSet(
@@ -99,16 +99,47 @@ func TestQuietHUDIngestSubscriptionAndLiveIngestStatus(testingContext *testing.T
 		"2026-01-01T00:10:00Z",
 		"2026-01-01T00:10:00Z",
 	)
-	if !ambientTargets.IsEmpty() {
-		testingContext.Fatalf("expected empty UITargetSet for ambient journal events, got %v", ambientTargets.Names())
+	if ambientTargets != events.NewUITargetSet(events.UITargetStats) {
+		testingContext.Fatalf("expected only UITargetStats for ambient journal events, got %v", ambientTargets.Names())
 	}
 	if testApp.timeRangeStats.TelemetryRevision() != revisionBeforeAmbient {
 		testingContext.Fatalf("expected ambient journal events to preserve TelemetryRevision %d, got %d",
 			revisionBeforeAmbient, testApp.timeRangeStats.TelemetryRevision())
 	}
+	for _, statsBoundEvent := range []journal.EventType{
+		journal.EventDocked,
+		journal.EventUndocked,
+		journal.EventFSSDiscoveryScan,
+		journal.EventShutdown,
+		journal.EventMusic,
+		journal.EventLoadGame,
+		journal.EventStatistics,
+	} {
+		statsTargets := testApp.publishJournalBatch(journal.NewEventSet(statsBoundEvent), "2026-01-01T00:12:00Z", "2026-01-01T00:12:00Z")
+		if !statsTargets.Has(events.UITargetStats) {
+			testingContext.Fatalf("expected %s to route to UITargetStats, got %v", journal.EventName(statsBoundEvent), statsTargets.Names())
+		}
+	}
+
+	// Pure session-bound ingestion (NewEvents == 0, SessionBoundsChanged == true) routes AppPlaySessionBoundsChanged
+	// to UITargetIngest and UITargetStats, increments TelemetryRevision, and preserves ClosedWindowRevision.
+	closedBeforeBounds := testApp.timeRangeStats.ClosedWindowRevision()
+	telemetryBeforeBounds := testApp.timeRangeStats.TelemetryRevision()
+	boundsTargets := testApp.publishIngestResult(journal.Result{
+		SessionBoundsChanged: true,
+		EarliestTimestamp:    "2026-01-01T00:15:00Z",
+		LatestTimestamp:      "2026-01-01T00:15:00Z",
+	})
+	if boundsTargets != events.NewUITargetSet(events.UITargetIngest, events.UITargetStats) {
+		testingContext.Fatalf("expected [ingest stats] on SessionBoundsChanged, got %v", boundsTargets.Names())
+	}
+	if testApp.timeRangeStats.TelemetryRevision() != telemetryBeforeBounds+1 || testApp.timeRangeStats.ClosedWindowRevision() != closedBeforeBounds {
+		testingContext.Fatalf("SessionBoundsChanged revisions: telemetry %d->%d, closed %d->%d",
+			telemetryBeforeBounds, testApp.timeRangeStats.TelemetryRevision(), closedBeforeBounds, testApp.timeRangeStats.ClosedWindowRevision())
+	}
 
 	// Telemetry, arrival, and vessel events must emit UITargetIngest and increment TelemetryRevision monotonically.
-	expectedTelemetryRevision := revisionBeforeAmbient
+	expectedTelemetryRevision := testApp.timeRangeStats.TelemetryRevision()
 	for _, telemetryEvent := range []journal.EventType{
 		journal.EventScan,
 		journal.EventFSDJump,

@@ -6,6 +6,7 @@ import (
 
 	"planisphere/internal/core/db"
 	"planisphere/internal/core/events"
+	"planisphere/internal/core/projection"
 	"planisphere/internal/replay/stats"
 	"planisphere/internal/sources/journal"
 	"planisphere/internal/testutil/journaltest"
@@ -62,11 +63,11 @@ func TestTimeRangeStatsCachingAndInvalidation(testingContext *testing.T) {
 		testingContext.Fatalf("expected cached BodiesScanned=1 before invalidation, got %d", cachedSummary.Metrics.BodiesScanned)
 	}
 
-	// Publishing AppModesChanged and AppExpeditionBoundsChanged preserves TimeRangeStats caches.
-	eventBus.PublishApp(events.AppModesChanged, events.AppExpeditionBoundsChanged)
-	if timeRangeStats.Generation() != initialRangeGeneration || timeRangeStats.CachedCount() != 1 {
-		testingContext.Fatalf("expected AppModesChanged and AppExpeditionBoundsChanged to preserve TimeRangeStats (gen=%d->%d, count=%d)",
-			initialRangeGeneration, timeRangeStats.Generation(), timeRangeStats.CachedCount())
+	// Publishing AppModesChanged, AppExpeditionBoundsChanged, and AppPlaySessionBoundsChanged preserves CareerStats and TimeRangeStats caches.
+	eventBus.PublishApp(events.AppModesChanged, events.AppExpeditionBoundsChanged, events.AppPlaySessionBoundsChanged)
+	if careerStats.Generation() != initialCareerGeneration || timeRangeStats.Generation() != initialRangeGeneration || timeRangeStats.CachedCount() != 1 {
+		testingContext.Fatalf("expected mode and session bound events to preserve stats caches (careerGen=%d->%d, rangeGen=%d->%d, count=%d)",
+			initialCareerGeneration, careerStats.Generation(), initialRangeGeneration, timeRangeStats.Generation(), timeRangeStats.CachedCount())
 	}
 	preservedSummary, preservedError := timeRangeStats.Compute(timeRange, nil)
 	if preservedError != nil || preservedSummary.Metrics.BodiesScanned != 1 {
@@ -485,9 +486,13 @@ func TestTimeRangeSessionEventsAdvanceTelemetryAndClosedRevisions(testingContext
 	}
 
 	beforeTelemetry, beforeClosed := timeRangeStats.TelemetryRevision(), timeRangeStats.ClosedWindowRevision()
+	eventBus.Publish(projection.Triggers{App: events.NewAppSet(events.AppPlaySessionBoundsChanged), EarliestTimestamp: "2026-01-18T19:50:00Z", LatestTimestamp: "2026-01-18T19:50:00Z"})
+	if timeRangeStats.TelemetryRevision() != beforeTelemetry+1 || timeRangeStats.ClosedWindowRevision() != beforeClosed {
+		testingContext.Fatalf("AppPlaySessionBoundsChanged: telemetry %d->%d, closed %d->%d", beforeTelemetry, timeRangeStats.TelemetryRevision(), beforeClosed, timeRangeStats.ClosedWindowRevision())
+	}
 	eventBus.PublishJournalRange(journal.NewEventSet(journal.EventShutdown), "2026-01-18T19:15:00Z", "2026-01-18T19:15:00Z")
-	if timeRangeStats.TelemetryRevision() != beforeTelemetry+1 || timeRangeStats.ClosedWindowRevision() != beforeClosed+1 {
+	if timeRangeStats.TelemetryRevision() != beforeTelemetry+2 || timeRangeStats.ClosedWindowRevision() != beforeClosed+1 {
 		testingContext.Fatalf("out-of-order Shutdown backfill: telemetry %d->%d, closed %d->%d",
-			beforeTelemetry, timeRangeStats.TelemetryRevision(), beforeClosed, timeRangeStats.ClosedWindowRevision())
+			beforeTelemetry+1, timeRangeStats.TelemetryRevision(), beforeClosed, timeRangeStats.ClosedWindowRevision())
 	}
 }

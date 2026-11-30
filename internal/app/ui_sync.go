@@ -81,11 +81,12 @@ func (app *App) registerUISubscriptions(bus *projection.Bus) {
 				events.AppCommanderFilterChanged,
 				events.AppDatabaseSwitched,
 				events.AppExpeditionModesChanged,
+				events.AppPlaySessionBoundsChanged,
 			),
 	)
 	bus.SubscribeUI(
 		events.UITargetStats,
-		projection.TriggersFrom(app.careerStats, app.timeRangeStats).
+		projection.TriggersFrom(app.careerStats, app.timeRangeStats, app.playSessions).
 			WithJournal(
 				journal.EventCommander,
 				journal.EventLoadGame,
@@ -93,8 +94,9 @@ func (app *App) registerUISubscriptions(bus *projection.Bus) {
 				journal.EventNewCommander,
 				journal.EventShutdown,
 				journal.EventMusic,
+				journal.EventStatistics,
 			).
-			WithApp(events.AppAdjustmentsChanged, events.AppExpeditionBoundsChanged, events.AppExpeditionModesChanged),
+			WithApp(events.AppAdjustmentsChanged, events.AppExpeditionBoundsChanged, events.AppExpeditionModesChanged, events.AppPlaySessionBoundsChanged),
 	)
 	bus.SubscribeUI(
 		events.UITargetPlan,
@@ -199,10 +201,18 @@ func (app *App) publishIngestResult(ingestResult journal.Result) events.UITarget
 	if bus == nil {
 		return 0
 	}
-	if ingestResult.CommandersBackfilled == 0 && !ingestResult.ProfilesChanged {
-		return app.publishJournalBatch(ingestResult.Events, ingestResult.EarliestTimestamp, ingestResult.LatestTimestamp)
+	var boundsTargets events.UITargetSet
+	if ingestResult.SessionBoundsChanged && ingestResult.NewEvents == 0 {
+		boundsTargets = bus.Publish(projection.Triggers{
+			App:               events.NewAppSet(events.AppPlaySessionBoundsChanged),
+			EarliestTimestamp: ingestResult.EarliestTimestamp,
+			LatestTimestamp:   ingestResult.LatestTimestamp,
+		})
 	}
-	targets := bus.PublishJournalRange(ingestResult.Events, ingestResult.EarliestTimestamp, ingestResult.LatestTimestamp)
+	if ingestResult.CommandersBackfilled == 0 && !ingestResult.ProfilesChanged {
+		return boundsTargets.Union(app.publishJournalBatch(ingestResult.Events, ingestResult.EarliestTimestamp, ingestResult.LatestTimestamp))
+	}
+	targets := boundsTargets.Union(bus.PublishJournalRange(ingestResult.Events, ingestResult.EarliestTimestamp, ingestResult.LatestTimestamp))
 	return targets.Union(bus.PublishApp(
 		events.AppCommanderFilterChanged,
 		events.AppSettingsChanged,

@@ -28,7 +28,9 @@ func TestPlaySessionsCachingSelectiveInvalidationAndCommanderFilter(testingConte
 
 	eventBus := projection.NewBus()
 	playSessions := projections.NewPlaySessions(databaseConnection, eventBus)
-	if !playSessions.Triggers().Journal.Has(journal.EventShutdown) || !playSessions.Triggers().App.Has(events.AppCommanderFilterChanged) {
+	if !playSessions.Triggers().Journal.Has(journal.EventShutdown) ||
+		!playSessions.Triggers().App.Has(events.AppCommanderFilterChanged) ||
+		!playSessions.Triggers().App.Has(events.AppPlaySessionBoundsChanged) {
 		testingContext.Fatalf("unexpected PlaySessions triggers: %+v", playSessions.Triggers())
 	}
 
@@ -40,9 +42,14 @@ func TestPlaySessionsCachingSelectiveInvalidationAndCommanderFilter(testingConte
 	if openErr != nil || len(openSessions) != 1 || openSessions[0].End.Sub(openSessions[0].Start) != 20*time.Minute {
 		testingContext.Fatalf("initial open window: %+v err=%v", openSessions, openErr)
 	}
+	initialCareer, initialCareerFound, initialCareerErr := playSessions.CareerDurationScoped(replay.ProfileScope{})
+	if initialCareerErr != nil || !initialCareerFound || initialCareer <= 0 {
+		testingContext.Fatalf("expected populated initial career duration, got %v found=%v err=%v", initialCareer, initialCareerFound, initialCareerErr)
+	}
 
-	// Insert a later live event (2026-06-02T10:45:00Z) in the active journal file and remove the historical row in DB:
-	// closed window must remain cached while open window refreshes to 45m.
+	// Advance ingested_journals.last_timestamp on the active file to 10:35:00Z and remove historical rows in SQL:
+	// AppPlaySessionBoundsChanged must preserve the closed historical window (< EarliestTimestamp) while evicting
+	// the open window and CareerDurationScoped so both reflect the new 35m tail.
 	var activeSourceFile string
 	if scanErr := databaseConnection.QueryRow(`SELECT source_file FROM journal_events WHERE timestamp = '2026-06-02T10:00:00Z'`).Scan(&activeSourceFile); scanErr != nil {
 		testingContext.Fatal(scanErr)
@@ -50,6 +57,30 @@ func TestPlaySessionsCachingSelectiveInvalidationAndCommanderFilter(testingConte
 	if _, execError := databaseConnection.Exec(`DELETE FROM journal_events WHERE timestamp < '2026-06-02T00:00:00Z'`); execError != nil {
 		testingContext.Fatal(execError)
 	}
+	if _, execError := databaseConnection.Exec(`UPDATE ingested_journals SET last_timestamp = '2026-06-02T10:35:00Z' WHERE file_name = ?`, activeSourceFile); execError != nil {
+		testingContext.Fatal(execError)
+	}
+	eventBus.Publish(projection.Triggers{
+		App:               events.NewAppSet(events.AppPlaySessionBoundsChanged),
+		EarliestTimestamp: "2026-06-02T10:35:00Z",
+		LatestTimestamp:   "2026-06-02T10:35:00Z",
+	})
+
+	boundsClosed, boundsClosedErr := playSessions.Sessions("2026-06-01T09:00:00Z", "2026-06-01T12:00:00Z")
+	if boundsClosedErr != nil || len(boundsClosed) != 1 {
+		testingContext.Fatalf("expected closed historical window to remain cached on AppPlaySessionBoundsChanged, got len=%d err=%v", len(boundsClosed), boundsClosedErr)
+	}
+	boundsOpen, boundsOpenErr := playSessions.Sessions("2026-06-02T09:00:00Z", "")
+	if boundsOpenErr != nil || len(boundsOpen) != 1 || boundsOpen[0].End.Sub(boundsOpen[0].Start) != 35*time.Minute {
+		testingContext.Fatalf("expected open window to reflect 35m last_timestamp on AppPlaySessionBoundsChanged, got %+v err=%v", boundsOpen, boundsOpenErr)
+	}
+	boundsCareer, boundsCareerFound, boundsCareerErr := playSessions.CareerDurationScoped(replay.ProfileScope{})
+	if boundsCareerErr != nil || !boundsCareerFound || boundsCareer != 35*time.Minute {
+		testingContext.Fatalf("expected CareerDurationScoped to evict and reflect 35m active session, got %v found=%v err=%v", boundsCareer, boundsCareerFound, boundsCareerErr)
+	}
+
+	// Insert a later live Shutdown (2026-06-02T10:45:00Z) in the active journal file:
+	// closed window must still remain cached while open window refreshes to 45m.
 	journaltest.InsertParsedLines(
 		testingContext,
 		databaseConnection,
@@ -68,11 +99,8 @@ func TestPlaySessionsCachingSelectiveInvalidationAndCommanderFilter(testingConte
 	if refreshedOpenErr != nil || len(refreshedOpen) != 1 || refreshedOpen[0].End.Sub(refreshedOpen[0].Start) != 45*time.Minute {
 		testingContext.Fatalf("expected open window to invalidate and refresh to 45m, got %+v err=%v", refreshedOpen, refreshedOpenErr)
 	}
-
-	// Warm career cache before disabling commander so AppCommanderFilterChanged verifies career eviction.
-	initialCareer, initialCareerFound, initialCareerErr := playSessions.CareerDurationScoped(replay.ProfileScope{})
-	if initialCareerErr != nil || !initialCareerFound || initialCareer <= 0 {
-		testingContext.Fatalf("expected populated career duration before disabling commander, got %v found=%v err=%v", initialCareer, initialCareerFound, initialCareerErr)
+	if _, _, warmAfterShutdownErr := playSessions.CareerDurationScoped(replay.ProfileScope{}); warmAfterShutdownErr != nil {
+		testingContext.Fatal(warmAfterShutdownErr)
 	}
 
 	// Disabling commander and publishing AppCommanderFilterChanged must invalidate both window and career caches.

@@ -15,18 +15,20 @@ const (
 	AppAdjustmentsChanged
 	AppSettingsChanged
 	AppDatabaseSwitched
+	AppPlaySessionBoundsChanged
 	appEventCount
 )
 
 var appEventNames = [appEventCount]string{
-	AppCommanderFilterChanged:  "CommanderFilterChanged",
-	AppModesChanged:            "ModesChanged",
-	AppExpeditionModesChanged:  "ExpeditionModesChanged",
-	AppExpeditionPlanChanged:   "ExpeditionPlanChanged",
-	AppExpeditionBoundsChanged: "ExpeditionBoundsChanged",
-	AppAdjustmentsChanged:      "AdjustmentsChanged",
-	AppSettingsChanged:         "SettingsChanged",
-	AppDatabaseSwitched:        "DatabaseSwitched",
+	AppCommanderFilterChanged:   "CommanderFilterChanged",
+	AppModesChanged:             "ModesChanged",
+	AppExpeditionModesChanged:   "ExpeditionModesChanged",
+	AppExpeditionPlanChanged:    "ExpeditionPlanChanged",
+	AppExpeditionBoundsChanged:  "ExpeditionBoundsChanged",
+	AppAdjustmentsChanged:       "AdjustmentsChanged",
+	AppSettingsChanged:          "SettingsChanged",
+	AppDatabaseSwitched:         "DatabaseSwitched",
+	AppPlaySessionBoundsChanged: "PlaySessionBoundsChanged",
 }
 
 // String returns the canonical name of the application event.

@@ -55,16 +55,18 @@ type Result struct {
 	NewEvents            int      // count of events actually inserted (not previously known)
 	CommandersBackfilled int      // count of existing journal_events rows whose identity was backfilled
 	ProfilesChanged      bool     // whether commander profile topology or expedition bindings changed
+	SessionBoundsChanged bool     // whether ingested_journals session bounds or rollover state advanced
 	Events               EventSet // set of newly inserted event types
-	EarliestTimestamp    string   // earliest timestamp among newly inserted or backfilled events
-	LatestTimestamp      string   // latest timestamp among newly inserted or backfilled events
+	EarliestTimestamp    string   // earliest timestamp among newly inserted, backfilled, or bound-advancing lines
+	LatestTimestamp      string   // latest timestamp among newly inserted, backfilled, or bound-advancing lines
 	Errors               []string
 }
 
 // HasChanges reports whether the ingestion pass inserted new events,
-// backfilled commander metadata on existing rows, or changed commander profiles.
+// backfilled commander metadata on existing rows, changed commander profiles,
+// or advanced journal session bounds.
 func (result Result) HasChanges() bool {
-	return result.NewEvents > 0 || result.CommandersBackfilled > 0 || result.ProfilesChanged
+	return result.NewEvents > 0 || result.CommandersBackfilled > 0 || result.ProfilesChanged || result.SessionBoundsChanged
 }
 
 // ObserveTimestamp records timestamp when it expands the earliest or latest bounds seen in result.
@@ -87,6 +89,7 @@ func (result *Result) merge(other Result) {
 	result.NewEvents += other.NewEvents
 	result.CommandersBackfilled += other.CommandersBackfilled
 	result.ProfilesChanged = result.ProfilesChanged || other.ProfilesChanged
+	result.SessionBoundsChanged = result.SessionBoundsChanged || other.SessionBoundsChanged
 	result.Events = result.Events.Union(other.Events)
 	result.ObserveTimestamp(other.EarliestTimestamp)
 	result.ObserveTimestamp(other.LatestTimestamp)
@@ -310,7 +313,12 @@ func processAppendedJournalLine(
 ) (bool, error) {
 	state.lines++
 	result.LinesRead++
-	if consumed, headerErr := tracker.ObserveHeaderOrContinued(trimmedLine); headerErr != nil || consumed {
+	if header, isHeader, isContinued, headerErr := tracker.observeHeaderOrContinued(trimmedLine); headerErr != nil || isHeader || isContinued {
+		if headerErr == nil && isHeader {
+			state.advanceLastTimestamp(header.Timestamp)
+		} else if headerErr == nil && isContinued {
+			state.advanceLastFromLine(trimmedLine)
+		}
 		return false, headerErr
 	}
 	parsedEvent, keepEvent, parseError := ParseLine(trimmedLine, fileName)
@@ -320,16 +328,11 @@ func processAppendedJournalLine(
 		}
 		return false, nil
 	}
-	if keepEvent {
-		state.advanceLastTimestamp(parsedEvent.Timestamp)
-	} else if rawTimestamp := PeekTimestamp(trimmedLine); rawTimestamp != "" {
-		if normalizedTimestamp, normalizeError := reference.NormalizeISO(rawTimestamp); normalizeError == nil {
-			state.advanceLastTimestamp(normalizedTimestamp)
-		}
-	}
 	if !keepEvent {
+		state.advanceLastFromLine(trimmedLine)
 		return false, nil
 	}
+	state.advanceLastTimestamp(parsedEvent.Timestamp)
 	onSighting := func(commander, fid, timestamp string) error {
 		_, err := statements.upsertCmdrStmt.Exec(commander, fid, timestamp, timestamp)
 		return err
@@ -366,6 +369,12 @@ func processAppendedJournalLine(
 func (state *fileState) advanceLastTimestamp(normalizedTimestamp string) {
 	if normalizedTimestamp != "" && (!state.last.Valid || normalizedTimestamp > state.last.String) {
 		state.last = sql.NullString{String: normalizedTimestamp, Valid: true}
+	}
+}
+
+func (state *fileState) advanceLastFromLine(trimmedLine []byte) {
+	if updated, advanced := advanceCanonicalOrNormalizedTimestamp(state.last.String, state.last.Valid, trimmedLine); advanced {
+		state.last = sql.NullString{String: updated, Valid: true}
 	}
 }
 
@@ -439,6 +448,7 @@ func (ingester *Ingester) ingestFile(path string, resolveProfiles bool) (Result,
 	if loadStateError != nil || alreadyUpToDate {
 		return result, false, loadStateError
 	}
+	initialState := state
 	fileHandle, openError := os.Open(path)
 	if openError != nil {
 		return result, false, openError
@@ -470,6 +480,12 @@ func (ingester *Ingester) ingestFile(path string, resolveProfiles bool) (Result,
 	})
 	if txError != nil {
 		return result, false, txError
+	}
+	if state.first != initialState.first || state.last != initialState.last || state.continuedPart != initialState.continuedPart {
+		result.SessionBoundsChanged = true
+		if state.last.Valid {
+			result.ObserveTimestamp(state.last.String)
+		}
 	}
 	result.FilesUpdated = 1
 	return result, shouldResolve, nil

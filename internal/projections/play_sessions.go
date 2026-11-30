@@ -12,9 +12,12 @@ import (
 
 var (
 	playSessionsJournalEvents = journal.AllEvents
-	playSessionsAppEvents     = events.NewAppSet(
+	playSessionsResetEvents   = events.NewAppSet(
 		events.AppCommanderFilterChanged,
 		events.AppDatabaseSwitched,
+	)
+	playSessionsAppEvents = playSessionsResetEvents.Add(
+		events.AppPlaySessionBoundsChanged,
 	)
 )
 
@@ -42,7 +45,7 @@ func NewPlaySessions(dbConn *sql.DB, bus *projection.Bus) *PlaySessions {
 	}
 	windows := projection.NewKeyedCache[string, []PlaySession](bus, "PlaySessions", triggers)
 	windows.SetInvalidationFilter(func(observed projection.Triggers, windowKey string) bool {
-		if !observed.App.IsEmpty() {
+		if observed.App.Intersects(playSessionsResetEvents) {
 			return true
 		}
 		return !projection.WindowEndsBefore(windowKey, observed.EarliestTimestamp)

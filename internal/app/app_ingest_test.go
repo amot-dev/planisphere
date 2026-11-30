@@ -70,7 +70,9 @@ func TestRescanJournalsSynchronousCompletionAndSelectiveCacheInvalidation(testin
 	}
 	careerGenerationBeforeNoOp := testApp.careerStats.Generation()
 
-	// Append a non-relevant journal line (Music) so LinesRead > 0 while NewEvents == 0.
+	// Append a non-relevant journal line (Music) advancing last_timestamp while NewEvents == 0:
+	// emits session-bound refresh while preserving lifetime careerStats and salesLedger caches,
+	// whereas a subsequent idempotent RescanJournals emits 0 data:changed events.
 	nonRelevantLine := `{"timestamp":"2026-01-01T00:02:00Z","event":"Music","MusicTrack":"Exploration"}` + "\n"
 	if writeError := os.WriteFile(journalFilePath, []byte(initialJournalContent+nonRelevantLine), 0o600); writeError != nil {
 		testingContext.Fatalf("append non-relevant line: %v", writeError)
@@ -87,16 +89,27 @@ func TestRescanJournalsSynchronousCompletionAndSelectiveCacheInvalidation(testin
 	emitMutex.Lock()
 	rescanStates := append([]bool(nil), observedScanningStates...)
 	rescanJournalChanges := journalChangedCount
+	observedScanningStates = nil
+	journalChangedCount = 0
 	emitMutex.Unlock()
 	if len(rescanStates) != 2 || !rescanStates[0] || rescanStates[1] {
 		testingContext.Fatalf("expected RescanJournals EventIngest scanning states [true, false], got %v", rescanStates)
 	}
-	if rescanJournalChanges != 0 {
-		testingContext.Fatalf("expected 0 journal data:changed emissions when NewEvents == 0, got %d", rescanJournalChanges)
+	if rescanJournalChanges != 1 {
+		testingContext.Fatalf("expected 1 session-bound data:changed emission on advancing non-relevant line, got %d", rescanJournalChanges)
 	}
-
 	if !testApp.careerStats.IsValid() || !testApp.salesLedger.IsValid() || testApp.careerStats.Generation() != careerGenerationBeforeNoOp {
 		testingContext.Fatalf("expected lifetime projection caches to remain valid when RescanJournals finds no new relevant events")
+	}
+
+	if noopError := testApp.RescanJournals(); noopError != nil {
+		testingContext.Fatalf("idempotent RescanJournals: %v", noopError)
+	}
+	emitMutex.Lock()
+	noopChanges := journalChangedCount
+	emitMutex.Unlock()
+	if noopChanges != 0 {
+		testingContext.Fatalf("expected 0 data:changed emissions on unchanged RescanJournals, got %d", noopChanges)
 	}
 
 	ingestStatus, statusError := testApp.GetIngestStatus()

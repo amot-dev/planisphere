@@ -91,8 +91,11 @@ func ParseHeaderOrContinuedLine(line []byte) (header FileheaderMeta, isHeader bo
 		if json.Unmarshal(trimmed, &payload) != nil {
 			return FileheaderMeta{}, false, 0, false
 		}
-		normalizedTS := strings.TrimSpace(payload.Timestamp)
-		if isoTS, err := reference.NormalizeISO(normalizedTS); err == nil {
+		rawTS := strings.TrimSpace(payload.Timestamp)
+		normalizedTS := ""
+		if isCanonicalUTCISO([]byte(rawTS)) {
+			normalizedTS = rawTS
+		} else if isoTS, err := reference.NormalizeISO(rawTS); err == nil {
 			normalizedTS = isoTS
 		}
 		if payload.Part < 1 {
@@ -229,6 +232,11 @@ func (tracker *SessionTracker) ApplyRollover(rollover RolloverIdentity) {
 
 // ObserveHeaderOrContinued parses Fileheader and Continued lines and resolves part > 1 rollovers.
 func (tracker *SessionTracker) ObserveHeaderOrContinued(line []byte) (bool, error) {
+	_, isHeader, isContinued, err := tracker.observeHeaderOrContinued(line)
+	return isHeader || isContinued, err
+}
+
+func (tracker *SessionTracker) observeHeaderOrContinued(line []byte) (FileheaderMeta, bool, bool, error) {
 	header, isHeader, continuedPart, isContinued := ParseHeaderOrContinuedLine(line)
 	if isHeader {
 		tracker.Part, tracker.GameVersion, tracker.Build, tracker.SeenHeaderOrLoad = header.Part, header.GameVersion, header.Build, true
@@ -238,20 +246,20 @@ func (tracker *SessionTracker) ObserveHeaderOrContinued(line []byte) (bool, erro
 			tracker.AttemptedRollover = true
 			rollover, err := tracker.LookupRollover(tracker.Part, header.Timestamp)
 			if err != nil {
-				return true, err
+				return header, true, false, err
 			}
 			tracker.ApplyRollover(rollover)
 			if header.GameVersion == "" && header.Build == "" && classifiedUniverse == "live" && rollover.Universe != "" {
 				tracker.Universe = rollover.Universe
 			}
 		}
-		return true, nil
+		return header, true, false, nil
 	}
 	if isContinued {
 		tracker.ContinuedPart = continuedPart
-		return true, nil
+		return FileheaderMeta{}, false, true, nil
 	}
-	return false, nil
+	return FileheaderMeta{}, false, false, nil
 }
 
 // ResolveTrailingRollover resolves rollover identity at end of file when part > 1 had zero events or headers.

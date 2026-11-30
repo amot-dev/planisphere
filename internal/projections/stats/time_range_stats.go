@@ -71,7 +71,10 @@ func NewTimeRangeStats(
 					journal.EventMusic,
 					journal.EventStatistics,
 				).
-				WithApp(events.AppExpeditionModesChanged),
+				WithApp(
+					events.AppExpeditionModesChanged,
+					events.AppPlaySessionBoundsChanged,
+				),
 			timeRangeStats.observeTrigger,
 		)
 	}
@@ -151,8 +154,8 @@ func (timeRangeStats *TimeRangeStats) EnsureMinClosedWindowRevision(minRevision 
 }
 
 // TelemetryRevision returns a monotonic revision counter that advances whenever
-// travel, discovery, realization, vessel, identity, or expedition mode triggers
-// may affect open waypoint telemetry drawers.
+// travel, discovery, realization, vessel, identity, session bound, or expedition
+// mode triggers may affect open waypoint telemetry drawers.
 func (timeRangeStats *TimeRangeStats) TelemetryRevision() uint64 {
 	timeRangeStats.watermarkMu.Lock()
 	defer timeRangeStats.watermarkMu.Unlock()
@@ -181,9 +184,11 @@ func (timeRangeStats *TimeRangeStats) observeTrigger(observed projection.Trigger
 				observed.EarliestTimestamp <= timeRangeStats.highWaterTimestamp)) {
 		timeRangeStats.closedWindowRevision++
 	}
-	latestObserved := max(observed.LatestTimestamp, observed.EarliestTimestamp)
-	if latestObserved > timeRangeStats.highWaterTimestamp {
-		timeRangeStats.highWaterTimestamp = latestObserved
+	if !observed.Journal.IsEmpty() {
+		latestObserved := max(observed.LatestTimestamp, observed.EarliestTimestamp)
+		if latestObserved > timeRangeStats.highWaterTimestamp {
+			timeRangeStats.highWaterTimestamp = latestObserved
+		}
 	}
 }
 
