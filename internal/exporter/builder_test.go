@@ -463,3 +463,36 @@ func TestBuildPlaytimeAdditiveAndSingleWaypointFallback(testingContext *testing.
 			len(singleSnapshot.RowDetails), singleSnapshot.InGameDuration, singleSnapshot.TransitInGameDuration, singleSnapshot.InSystemInGameDuration, singleSnapshot.ModeBuckets)
 	}
 }
+
+func TestBuildActiveTrailingPlaytimeAfterFinalPlannedWaypoint(testingContext *testing.T) {
+	fixture := setupExportFixture(testingContext)
+	builderDependencies := fixture.builderDeps(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+	defaultModes := expeditiontest.LookupDefaultModes(testingContext, fixture.databaseConnection)
+	fixture.insertLines(testingContext,
+		`{"timestamp":"2026-04-01T09:50:00Z","event":"LoadGame","Commander":"CMDR Tester","Ship":"Mandalay"}`,
+		`{"timestamp":"2026-04-01T09:55:00Z","event":"Location","StarSystem":"Sol","SystemAddress":1001,"StarPos":[0,0,0]}`,
+		`{"timestamp":"2026-04-01T10:00:00Z","event":"FSDJump","StarSystem":"Midpoint","SystemAddress":1002,"StarPos":[40,0,0],"JumpDist":40.0}`,
+		`{"timestamp":"2026-04-01T11:00:00Z","event":"FSDJump","StarSystem":"Alpha","SystemAddress":2002,"StarPos":[100,0,0],"JumpDist":60.0}`,
+		`{"timestamp":"2026-04-01T11:30:00Z","event":"Shutdown"}`,
+		`{"timestamp":"2026-04-01T12:00:00Z","event":"LoadGame","Commander":"CMDR Tester","Ship":"Mandalay"}`,
+		`{"timestamp":"2026-04-01T12:00:00Z","event":"FSDJump","StarSystem":"Outbound","SystemAddress":3003,"StarPos":[250,0,0],"JumpDist":150.0}`,
+		`{"timestamp":"2026-04-01T13:00:00Z","event":"Scan","ScanType":"Detailed","BodyName":"Outbound 1","BodyID":1,"StarSystem":"Outbound","SystemAddress":3003,"PlanetClass":"Water world","MassEM":1.2,"WasDiscovered":false,"WasMapped":false}`,
+	)
+	activeExpedition, createError := expedition.CreateWithWaypoints(fixture.databaseConnection, "Post Final Waypoint", "", []expedition.SeedWaypoint{{SystemName: "Sol"}, {SystemName: "Alpha"}})
+	if setupError := errors.Join(createError, expedition.StartTx(fixture.databaseConnection, activeExpedition.ID, "2026-04-01T09:55:00Z", defaultModes.Exploration)); setupError != nil {
+		testingContext.Fatalf("setup active expedition: %v", setupError)
+	}
+	singleSnapshot, buildError := exporter.Build(fixture.databaseConnection, activeExpedition.ID, builderDependencies)
+	if buildError != nil || singleSnapshot.Expedition.InGameSeconds == nil || *singleSnapshot.Expedition.InGameSeconds != 9000 || *singleSnapshot.Expedition.TransitInGameSeconds != 7200 ||
+		len(singleSnapshot.ModeBuckets) != 1 || *singleSnapshot.ModeBuckets[0].InGameSeconds != 9000 || *singleSnapshot.ModeBuckets[0].TransitInGameSeconds != 7200 ||
+		math.Abs(*singleSnapshot.Expedition.Derived.AvgDistancePerHourLy-100.0) > 0.01 || math.Abs(*singleSnapshot.ModeBuckets[0].Derived.AvgDistancePerHourLy-100.0) > 0.01 {
+		testingContext.Fatalf("unexpected single-mode trailing playtime or pace: err=%v exp=%+v modes=%+v", buildError, singleSnapshot.Expedition, singleSnapshot.ModeBuckets)
+	}
+	modeError := expedition.SetActiveModeTx(fixture.databaseConnection, activeExpedition.ID, defaultModes.Travel)
+	multiSnapshot, multiError := exporter.Build(fixture.databaseConnection, activeExpedition.ID, builderDependencies)
+	if combinedError := errors.Join(modeError, multiError); combinedError != nil || len(multiSnapshot.ModeBuckets) != 2 ||
+		multiSnapshot.ModeBuckets[1].InGameSeconds == nil || *multiSnapshot.ModeBuckets[1].InGameSeconds != 3600 || *multiSnapshot.ModeBuckets[1].TransitInGameSeconds != 3600 ||
+		math.Abs(*multiSnapshot.ModeBuckets[1].Derived.AvgDistancePerHourLy-150.0) > 0.01 || math.Abs(*multiSnapshot.ModeBuckets[1].Derived.AvgBodiesScannedPerHour-1.0) > 0.01 {
+		testingContext.Fatalf("unexpected multi-mode trailing bucket playtime or pace: err=%v modes=%+v", combinedError, multiSnapshot.ModeBuckets)
+	}
+}

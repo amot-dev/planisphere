@@ -49,7 +49,8 @@ func Build(databaseConnection *sql.DB, expeditionID int64, dependencies BuilderD
 	if detailsError := populateRowDetailsAndBaseline(databaseConnection, planView, currentTime, dependencies.Projections, &exportSnapshot); detailsError != nil {
 		return ExpeditionExport{}, detailsError
 	}
-	if playtimeError := populateExpeditionPlaytime(expeditionRecord, displayStart, departed, dependencies.Projections, &exportSnapshot); playtimeError != nil {
+	trailingPlay, playtimeError := populateExpeditionPlaytime(expeditionRecord, displayStart, departed, dependencies.Projections, &exportSnapshot)
+	if playtimeError != nil {
 		return ExpeditionExport{}, playtimeError
 	}
 	exportSnapshot.Expedition.Derived = ComputeDerivedMetrics(
@@ -59,7 +60,7 @@ func Build(databaseConnection *sql.DB, expeditionID int64, dependencies BuilderD
 		exportSnapshot.Expedition.ElapsedDays,
 		exportSnapshot.Expedition.InGameSeconds,
 	)
-	if bucketsError := populateModeBuckets(planView, queryAfter, departed, dependencies.Projections, &exportSnapshot); bucketsError != nil {
+	if bucketsError := populateModeBuckets(planView, queryAfter, departed, trailingPlay, dependencies.Projections, &exportSnapshot); bucketsError != nil {
 		return ExpeditionExport{}, bucketsError
 	}
 	exportSnapshot.LegTelemetry, exportSnapshot.RegionBuckets = BuildLegAndRegionTelemetry(planView, exportSnapshot.RowDetails, currentTime)
@@ -203,46 +204,72 @@ func resolveOpenWaypointElapsed(details *expedition.WaypointDetails, currentTime
 	}
 }
 
+type trailingPlaytime struct {
+	transitSeconds int64
+	hasInGame      bool
+}
+
+func (accumulator *playtimeAccumulator) addTransitSeconds(transitSeconds int64) {
+	accumulator.hasInGame = true
+	accumulator.totalSeconds += transitSeconds
+	accumulator.transitSeconds += transitSeconds
+}
+
+// resolveTrailingPlayFrom returns the start of any expedition playtime window not
+// covered by rowDetails, such as single-waypoint departures or active flight after
+// departing the final planned waypoint.
+func resolveTrailingPlayFrom(expeditionRecord expedition.Expedition, displayStart string, rowDetails []expedition.WaypointDetails) string {
+	if displayStart == "" {
+		return ""
+	}
+	if len(rowDetails) == 0 {
+		return displayStart
+	}
+	lastTo := rowDetails[len(rowDetails)-1].To
+	if lastTo != "" && (expeditionRecord.EndTimestamp == "" || expeditionRecord.EndTimestamp > lastTo) {
+		return lastTo
+	}
+	return ""
+}
+
 func populateExpeditionPlaytime(
 	expeditionRecord expedition.Expedition,
 	displayStart string,
 	departed bool,
 	expeditionProjections *expedition.Projections,
 	exportSnapshot *ExpeditionExport,
-) error {
+) (trailingPlaytime, error) {
 	if !departed {
-		return nil
+		return trailingPlaytime{}, nil
 	}
 	var accumulated playtimeAccumulator
 	for index := range exportSnapshot.RowDetails {
 		accumulated.addWaypointDetails(&exportSnapshot.RowDetails[index])
 	}
-	if !accumulated.hasInGame && expeditionProjections.PlaySessions != nil && displayStart != "" {
-		sessions, sessionError := expeditionProjections.PlaySessions.SessionsScoped(displayStart, expeditionRecord.EndTimestamp, expeditionRecord.ProfileScope())
+	var trailingPlay trailingPlaytime
+	if trailingFrom := resolveTrailingPlayFrom(expeditionRecord, displayStart, exportSnapshot.RowDetails); trailingFrom != "" && expeditionProjections.PlaySessions != nil {
+		sessions, sessionError := expeditionProjections.PlaySessions.SessionsScoped(trailingFrom, expeditionRecord.EndTimestamp, expeditionRecord.ProfileScope())
 		if sessionError != nil {
-			return fmt.Errorf("compute expedition play sessions: %w", sessionError)
+			return trailingPlaytime{}, fmt.Errorf("compute expedition play sessions: %w", sessionError)
 		}
-		if playDuration, hasPlay := replay.SumPlayDuration(sessions, displayStart, expeditionRecord.EndTimestamp); hasPlay {
-			totalSeconds := int64(playDuration / time.Second)
-			accumulated = playtimeAccumulator{
-				totalSeconds:   totalSeconds,
-				transitSeconds: totalSeconds,
-				hasInGame:      true,
-			}
+		if playDuration, hasPlay := replay.SumPlayDuration(sessions, trailingFrom, expeditionRecord.EndTimestamp); hasPlay {
+			trailingPlay = trailingPlaytime{transitSeconds: int64(playDuration / time.Second), hasInGame: true}
+			accumulated.addTransitSeconds(trailingPlay.transitSeconds)
 		}
 	}
 	if !accumulated.hasInGame {
-		return nil
+		return trailingPlay, nil
 	}
 	exportSnapshot.InGameSeconds, exportSnapshot.InGameDuration, exportSnapshot.TransitInGameSeconds, exportSnapshot.TransitInGameDuration, exportSnapshot.InSystemInGameSeconds, exportSnapshot.InSystemInGameDuration = accumulated.labelsAndPtrs()
 	exportSnapshot.Expedition.InGameSeconds, exportSnapshot.Expedition.InGameDuration, exportSnapshot.Expedition.TransitInGameSeconds, exportSnapshot.Expedition.TransitInGameDuration, exportSnapshot.Expedition.InSystemInGameSeconds, exportSnapshot.Expedition.InSystemInGameDuration = accumulated.labelsAndPtrs()
-	return nil
+	return trailingPlay, nil
 }
 
 func populateModeBuckets(
 	planView expedition.PlanView,
 	queryAfter string,
 	departed bool,
+	trailingPlay trailingPlaytime,
 	expeditionProjections *expedition.Projections,
 	exportSnapshot *ExpeditionExport,
 ) error {
@@ -273,7 +300,7 @@ func populateModeBuckets(
 		}
 		return nil
 	}
-	buckets, computeError := computeFilteredModeBuckets(planView, queryAfter, candidateModes, expeditionProjections, exportSnapshot.RowDetails, exportSnapshot.Expedition.ElapsedDays)
+	buckets, computeError := computeFilteredModeBuckets(planView, queryAfter, candidateModes, trailingPlay, expeditionProjections, exportSnapshot.RowDetails, exportSnapshot.Expedition.ElapsedDays)
 	if computeError != nil {
 		return computeError
 	}
@@ -281,7 +308,11 @@ func populateModeBuckets(
 	return nil
 }
 
-func accumulateModePlaytime(planView expedition.PlanView, rowDetails []expedition.WaypointDetails) map[int64]playtimeAccumulator {
+func accumulateModePlaytime(
+	planView expedition.PlanView,
+	rowDetails []expedition.WaypointDetails,
+	trailingPlay trailingPlaytime,
+) map[int64]playtimeAccumulator {
 	modeIDByRowID := make(map[int64]int64, len(planView.Rows))
 	for _, rowView := range planView.Rows {
 		if rowView.Row.RowType == expedition.RowWaypoint && rowView.Number > 1 && rowView.LegModeID > 0 {
@@ -298,6 +329,17 @@ func accumulateModePlaytime(planView expedition.PlanView, rowDetails []expeditio
 		accumulator.addWaypointDetails(&rowDetails[index])
 		playtimeByModeID[modeID] = accumulator
 	}
+	if trailingPlay.hasInGame {
+		trailingModeID := planView.Expedition.ActiveModeID
+		if trailingModeID <= 0 {
+			trailingModeID = planView.DefaultModeID
+		}
+		if trailingModeID > 0 {
+			accumulator := playtimeByModeID[trailingModeID]
+			accumulator.addTransitSeconds(trailingPlay.transitSeconds)
+			playtimeByModeID[trailingModeID] = accumulator
+		}
+	}
 	return playtimeByModeID
 }
 
@@ -305,6 +347,7 @@ func computeFilteredModeBuckets(
 	planView expedition.PlanView,
 	queryAfter string,
 	candidateModes []modes.Mode,
+	trailingPlay trailingPlaytime,
 	expeditionProjections *expedition.Projections,
 	rowDetails []expedition.WaypointDetails,
 	expeditionElapsedDays *float64,
@@ -312,7 +355,7 @@ func computeFilteredModeBuckets(
 	expeditionRecord := planView.Expedition
 	expScope := expeditionRecord.ProfileScope()
 	expeditionRange := replaystats.Range{After: queryAfter, Until: expeditionRecord.EndTimestamp}
-	playtimeByModeID := accumulateModePlaytime(planView, rowDetails)
+	playtimeByModeID := accumulateModePlaytime(planView, rowDetails, trailingPlay)
 	buckets := make([]ModeBucket, 0, len(candidateModes))
 	for _, modeItem := range candidateModes {
 		modeID := modeItem.ID
