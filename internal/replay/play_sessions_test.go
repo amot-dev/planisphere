@@ -372,3 +372,70 @@ func TestPlaySessionsSameSecondTieBreakLongHorizonAndMixedArchive(testingContext
 		}
 	}
 }
+
+func TestSumPlayDurationBinarySearchMultiProfilePointAndLiteral(testingContext *testing.T) {
+	databaseConnection := dbtest.OpenMemory(testingContext)
+	journaltest.IngestFiles(testingContext, databaseConnection, map[string][]string{
+		"Journal.2026-06-20T080000.01.log": {
+			`{"timestamp":"2026-06-20T08:00:00Z","event":"LoadGame","Commander":"CmdrLong","FID":"F960","Ship":"Mandalay","Odyssey":true}`,
+			`{"timestamp":"2026-06-20T09:00:00Z","event":"Shutdown"}`,
+		},
+		"Journal.2026-06-20T100000.01.log": {
+			`{"timestamp":"2026-06-20T10:00:00Z","event":"LoadGame","Commander":"CmdrLong","FID":"F960","Ship":"Mandalay","Odyssey":true}`,
+			`{"timestamp":"2026-06-20T14:00:00Z","event":"Shutdown"}`,
+		},
+		"Journal.2026-06-20T103000.01.log": {
+			`{"timestamp":"2026-06-20T10:30:00Z","event":"LoadGame","Commander":"CmdrShort","FID":"F961","Ship":"Anaconda","Odyssey":true}`,
+			`{"timestamp":"2026-06-20T11:00:00Z","event":"Shutdown"}`,
+			`{"timestamp":"2026-06-20T11:30:00Z","event":"LoadGame","Commander":"CmdrShort","FID":"F961","Ship":"Anaconda","Odyssey":true}`,
+			`{"timestamp":"2026-06-20T12:00:00Z","event":"Shutdown"}`,
+		},
+		"Journal.2026-06-20T150000.01.log": {
+			`{"timestamp":"2026-06-20T15:00:00Z","event":"LoadGame","Commander":"CmdrLong","FID":"F960","Ship":"Mandalay","Odyssey":true}`,
+			`{"timestamp":"2026-06-20T16:00:00Z","event":"Shutdown"}`,
+			`{"timestamp":"2026-06-20T18:00:00Z","event":"LoadGame","Commander":"CmdrLong","FID":"F960","Ship":"Mandalay","Odyssey":true}`,
+			`{"timestamp":"2026-06-20T19:00:00Z","event":"Shutdown"}`,
+		},
+	})
+
+	var longProfileID int64
+	if scanError := databaseConnection.QueryRow(`SELECT id FROM commander_profiles WHERE display_name = 'CmdrLong'`).Scan(&longProfileID); scanError != nil {
+		testingContext.Fatalf("lookup CmdrLong: %v", scanError)
+	}
+	singleProfileSessions, singleError := replay.QueryPlaySessionsScoped(databaseConnection, "", "", replay.NewProfileScope([]int64{longProfileID}))
+	allProfileSessions, allError := replay.QueryPlaySessionsScoped(databaseConnection, "", "", replay.ProfileScope{})
+	if singleError != nil || allError != nil || len(singleProfileSessions) != 4 || len(allProfileSessions) != 6 {
+		testingContext.Fatalf("unexpected session counts single=%d (%v) all=%d (%v)", len(singleProfileSessions), singleError, len(allProfileSessions), allError)
+	}
+
+	literalSessions := []replay.PlaySession{
+		{ProfileID: 1, Start: time.Date(2026, 6, 20, 10, 0, 0, 0, time.UTC), End: time.Date(2026, 6, 20, 11, 0, 0, 0, time.UTC)},
+		{ProfileID: 1, Start: time.Date(2026, 6, 20, 12, 0, 0, 0, time.UTC), End: time.Date(2026, 6, 20, 13, 0, 0, 0, time.UTC)},
+		{ProfileID: 1, Start: time.Date(2026, 6, 20, 14, 0, 0, 0, time.UTC), End: time.Date(2026, 6, 20, 15, 0, 0, 0, time.UTC)},
+	}
+
+	cases := []struct {
+		name             string
+		sessions         []replay.PlaySession
+		fromTimestamp    string
+		toTimestamp      string
+		expectedDuration time.Duration
+		expectedOverlap  bool
+	}{
+		{"single-profile skip and break", singleProfileSessions, "2026-06-20T15:15:00Z", "2026-06-20T15:45:00Z", 30 * time.Minute, true},
+		{"single-profile before all", singleProfileSessions, "2026-06-20T07:00:00Z", "2026-06-20T07:30:00Z", 0, false},
+		{"single-profile after all", singleProfileSessions, "2026-06-20T19:30:00Z", "2026-06-20T20:00:00Z", 0, false},
+		{"multi-profile earlier End exceeds later End", allProfileSessions, "2026-06-20T13:00:00Z", "2026-06-20T13:30:00Z", 30 * time.Minute, true},
+		{"multi-profile skip past overlapping prefix", allProfileSessions, "2026-06-20T15:10:00Z", "2026-06-20T15:40:00Z", 30 * time.Minute, true},
+		{"point interval at session Start", allProfileSessions, "2026-06-20T15:00:00Z", "2026-06-20T15:00:00Z", 0, true},
+		{"struct literal zero maxEnd fallback", literalSessions, "2026-06-20T12:15:00Z", "2026-06-20T12:45:00Z", 30 * time.Minute, true},
+		{"struct literal point interval at Start", literalSessions, "2026-06-20T14:00:00Z", "2026-06-20T14:00:00Z", 0, true},
+	}
+	for _, testCase := range cases {
+		actualDuration, actualOverlap := replay.SumPlayDuration(testCase.sessions, testCase.fromTimestamp, testCase.toTimestamp)
+		if actualDuration != testCase.expectedDuration || actualOverlap != testCase.expectedOverlap {
+			testingContext.Errorf("%s: got (%v, %v), want (%v, %v)",
+				testCase.name, actualDuration, actualOverlap, testCase.expectedDuration, testCase.expectedOverlap)
+		}
+	}
+}

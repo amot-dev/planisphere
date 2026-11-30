@@ -116,24 +116,39 @@ func (app *App) warmInitialStats() {
 			activeExpedition = &loadedExpedition
 		}
 	}
-	if app.careerStats != nil {
+	if app.careerStats != nil || app.playSessions != nil {
 		var careerScope replay.ProfileScope
 		if activeExpedition != nil && settings.CareerBaselineScope(app.db) != settings.CareerScopeAllEnabled {
 			careerScope = activeExpedition.ProfileScope()
 		}
 		careerScope = replay.NormalizeAllTimeProfileScope(app.db, careerScope)
-		if _, metricsError := app.careerStats.GetScoped(careerScope); metricsError != nil {
-			log.Printf("warm initial career stats: %v", metricsError)
+		if app.careerStats != nil {
+			if _, metricsError := app.careerStats.GetScoped(careerScope); metricsError != nil {
+				log.Printf("warm initial career stats: %v", metricsError)
+			}
+		}
+		if app.playSessions != nil {
+			if _, _, careerPlayError := app.playSessions.CareerDurationScoped(careerScope); careerPlayError != nil {
+				log.Printf("warm initial career play duration: %v", careerPlayError)
+			}
 		}
 	}
-	if activeExpedition != nil && app.timeRangeStats != nil && activeExpedition.StartTimestamp != "" {
-		queryAfter, _, departed, startError := expedition.EffectiveStart(app.db, *activeExpedition)
+	if activeExpedition != nil && (app.timeRangeStats != nil || app.playSessions != nil) && activeExpedition.StartTimestamp != "" {
+		queryAfter, displayStart, departed, startError := expedition.EffectiveStart(app.db, *activeExpedition)
 		if startError != nil {
 			log.Printf("warm initial stats resolve effective start %d: %v", activeID, startError)
 		} else if departed {
-			expeditionRange := stats.Range{After: queryAfter, Until: activeExpedition.EndTimestamp}
-			if _, statsError := app.timeRangeStats.Compute(expeditionRange, &stats.Filter{Scope: activeExpedition.ProfileScope()}); statsError != nil {
-				log.Printf("warm initial stats compute expedition %d: %v", activeID, statsError)
+			expeditionScope := activeExpedition.ProfileScope()
+			if app.timeRangeStats != nil {
+				expeditionRange := stats.Range{After: queryAfter, Until: activeExpedition.EndTimestamp}
+				if _, statsError := app.timeRangeStats.Compute(expeditionRange, &stats.Filter{Scope: expeditionScope}); statsError != nil {
+					log.Printf("warm initial stats compute expedition %d: %v", activeID, statsError)
+				}
+			}
+			if app.playSessions != nil && displayStart != "" {
+				if _, sessionError := app.playSessions.SessionsScoped(displayStart, activeExpedition.EndTimestamp, expeditionScope); sessionError != nil {
+					log.Printf("warm initial play sessions expedition %d: %v", activeID, sessionError)
+				}
 			}
 		}
 	}

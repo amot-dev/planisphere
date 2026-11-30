@@ -61,12 +61,13 @@ func populateWindowTelemetry(expeditionProjections *Projections, timeRange repla
 
 func populateOriginWaypointDetails(
 	dbConn *sql.DB,
-	expeditionRecord Expedition,
+	baselineScope replay.ProfileScope,
 	targetRow Row,
 	waypointDetails *WaypointDetails,
 	expeditionProjections *Projections,
+	preloadedSessions []replay.PlaySession,
+	hasPreloadedSessions bool,
 ) error {
-	baselineScope := resolveOriginBaselineScope(dbConn, expeditionRecord)
 	waypointDetails.Kind = "origin"
 	waypointDetails.ArrivedAt = targetRow.VisitedAt
 	firstTimestamp := replay.FirstEventTimestampScoped(dbConn, baselineScope)
@@ -84,9 +85,13 @@ func populateOriginWaypointDetails(
 		return telemetryError
 	}
 	if expeditionProjections.PlaySessions != nil {
-		originSessions, sessionError := expeditionProjections.PlaySessions.SessionsScoped(waypointDetails.From, waypointDetails.To, baselineScope)
-		if sessionError != nil {
-			return sessionError
+		originSessions := preloadedSessions
+		if !hasPreloadedSessions {
+			var sessionError error
+			originSessions, sessionError = expeditionProjections.PlaySessions.SessionsScoped(waypointDetails.From, waypointDetails.To, baselineScope)
+			if sessionError != nil {
+				return sessionError
+			}
 		}
 		if originPlayDuration, hasPlay := replay.SumPlayDuration(originSessions, waypointDetails.From, waypointDetails.To); hasPlay {
 			applyOriginPlayDuration(waypointDetails, originPlayDuration)
@@ -412,7 +417,8 @@ func Details(dbConn *sql.DB, rowID int64, expeditionProjections *Projections) (W
 
 	waypointDetails := WaypointDetails{RowID: rowID, Number: selfNumber, ShipsUsed: []string{}}
 	if selfNumber == 1 {
-		if originError := populateOriginWaypointDetails(dbConn, expeditionRecord, targetRow, &waypointDetails, expeditionProjections); originError != nil {
+		baselineScope := resolveOriginBaselineScope(dbConn, expeditionRecord)
+		if originError := populateOriginWaypointDetails(dbConn, baselineScope, targetRow, &waypointDetails, expeditionProjections, nil, false); originError != nil {
 			return waypointDetails, originError
 		}
 	} else if legError := populateLegDetails(dbConn, expeditionRecord, targetRow, rows, &waypointDetails, expeditionProjections); legError != nil {

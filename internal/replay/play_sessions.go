@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"math"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -17,6 +18,7 @@ type PlaySession struct {
 	ProfileID int64
 	Start     time.Time
 	End       time.Time
+	maxEnd    time.Time
 }
 
 type playProfileKey struct {
@@ -110,7 +112,11 @@ func QueryPlaySessionsScoped(queryer db.Queryer, startTimestamp, endTimestamp st
 	if queryError != nil {
 		return nil, queryError
 	}
-	var resolved []PlaySession
+	totalSessions := 0
+	for _, profileSessions := range sessionsByProfile {
+		totalSessions += len(profileSessions)
+	}
+	resolved := make([]PlaySession, 0, totalSessions)
 	for _, profileSessions := range sessionsByProfile {
 		resolved = append(resolved, profileSessions...)
 	}
@@ -121,6 +127,11 @@ func QueryPlaySessionsScoped(queryer db.Queryer, startTimestamp, endTimestamp st
 			cmp.Compare(left.ProfileID, right.ProfileID),
 		)
 	})
+	var runningMaxEnd time.Time
+	for index := range resolved {
+		runningMaxEnd = laterTime(runningMaxEnd, resolved[index].End)
+		resolved[index].maxEnd = runningMaxEnd
+	}
 	return resolved, nil
 }
 
@@ -217,10 +228,19 @@ func SumPlayDuration(sessions []PlaySession, fromTimestamp, toTimestamp string) 
 		(hasFrom && hasTo && toTime.Before(fromTime)) {
 		return 0, false
 	}
+	startIndex := 0
+	if hasFrom && !sessions[0].maxEnd.IsZero() {
+		startIndex = sort.Search(len(sessions), func(index int) bool {
+			return !sessions[index].maxEnd.Before(fromTime)
+		})
+	}
 	var totalDuration time.Duration
 	hasOverlap := false
 	isPointInterval := hasFrom && hasTo && fromTime.Equal(toTime)
-	for _, session := range sessions {
+	for _, session := range sessions[startIndex:] {
+		if hasTo && session.Start.After(toTime) {
+			break
+		}
 		clipStart := laterTime(session.Start, fromTime)
 		clipEnd := session.End
 		if hasTo && clipEnd.After(toTime) {

@@ -109,15 +109,42 @@ func populateBatchLegShipsUsed(
 func buildOriginBaselineDetails(
 	dbConn *sql.DB,
 	expeditionRecord Expedition,
-	targetRow Row,
+	originRow *Row,
+	rowDetails []WaypointDetails,
+	expeditionScope replay.ProfileScope,
 	expeditionProjections *Projections,
-) (*WaypointDetails, error) {
-	originDetails := WaypointDetails{RowID: targetRow.ID, Number: 1, ShipsUsed: []string{}}
-	if originError := populateOriginWaypointDetails(dbConn, expeditionRecord, targetRow, &originDetails, expeditionProjections); originError != nil {
-		return nil, originError
+) (*WaypointDetails, []replay.PlaySession, bool, error) {
+	if originRow == nil {
+		return nil, nil, false, nil
+	}
+	baselineScope := resolveOriginBaselineScope(dbConn, expeditionRecord)
+	originTo := originRow.DepartedAt
+	var preloadedSessions []replay.PlaySession
+	hasPreloadedSessions := false
+	if expeditionProjections.PlaySessions != nil &&
+		originTo != "" &&
+		len(rowDetails) > 0 &&
+		baselineScope.CacheKeySuffix() == expeditionScope.CacheKeySuffix() {
+		_, latestTo := computeBatchPlaySpan(rowDetails)
+		unifiedTo := ""
+		if latestTo != "" {
+			unifiedTo = max(originTo, latestTo)
+		}
+		var sessionError error
+		preloadedSessions, sessionError = expeditionProjections.PlaySessions.SessionsScoped("", unifiedTo, expeditionScope)
+		if sessionError != nil {
+			return nil, nil, false, sessionError
+		}
+		hasPreloadedSessions = true
+	}
+	originDetails := WaypointDetails{RowID: originRow.ID, Number: 1, ShipsUsed: []string{}}
+	if originError := populateOriginWaypointDetails(
+		dbConn, baselineScope, *originRow, &originDetails, expeditionProjections, preloadedSessions, hasPreloadedSessions,
+	); originError != nil {
+		return nil, nil, false, originError
 	}
 	originDetails.Elapsed = formatLegElapsed(originDetails.From, originDetails.To)
-	return &originDetails, nil
+	return &originDetails, preloadedSessions, hasPreloadedSessions, nil
 }
 
 // DetailsBatch computes the origin baseline (when Waypoint #1 is visited) and
@@ -134,7 +161,7 @@ func DetailsBatch(dbConn *sql.DB, planView PlanView, expeditionProjections *Proj
 	legCapacity := max(len(rows)-1, 0)
 	rowDetails := make([]WaypointDetails, 0, legCapacity)
 	legRanges := make([]replaystats.Range, 0, legCapacity)
-	var originBaseline *WaypointDetails
+	var originRow *Row
 
 	waypointNumber := 0
 	for index := range rows {
@@ -147,10 +174,7 @@ func DetailsBatch(dbConn *sql.DB, planView PlanView, expeditionProjections *Proj
 			continue
 		}
 		if waypointNumber == 1 {
-			var originError error
-			if originBaseline, originError = buildOriginBaselineDetails(dbConn, planView.Expedition, targetRow, expeditionProjections); originError != nil {
-				return nil, nil, originError
-			}
+			originRow = &rows[index]
 			continue
 		}
 		precedingRow := latestVisitedRow
@@ -165,10 +189,16 @@ func DetailsBatch(dbConn *sql.DB, planView PlanView, expeditionProjections *Proj
 		rowDetails = append(rowDetails, waypointDetails)
 		legRanges = append(legRanges, legRange)
 	}
+	originBaseline, preloadedSessions, hasPreloadedSessions, originError := buildOriginBaselineDetails(
+		dbConn, planView.Expedition, originRow, rowDetails, expScope, expeditionProjections,
+	)
+	if originError != nil {
+		return nil, nil, originError
+	}
 	if shipsError := populateBatchLegShipsUsed(dbConn, expeditionProjections, rowDetails, legRanges, expScope); shipsError != nil {
 		return nil, nil, shipsError
 	}
-	if playError := populateBatchLegPlayDurations(expeditionProjections, rowDetails, expScope); playError != nil {
+	if playError := populateBatchLegPlayDurations(expeditionProjections, rowDetails, expScope, preloadedSessions, hasPreloadedSessions); playError != nil {
 		return nil, nil, playError
 	}
 	for index := range rowDetails {
@@ -210,14 +240,20 @@ func populateBatchLegPlayDurations(
 	expeditionProjections *Projections,
 	rowDetails []WaypointDetails,
 	scope replay.ProfileScope,
+	preloadedSessions []replay.PlaySession,
+	hasPreloadedSessions bool,
 ) error {
 	if expeditionProjections.PlaySessions == nil || len(rowDetails) == 0 {
 		return nil
 	}
-	earliestFrom, latestTo := computeBatchPlaySpan(rowDetails)
-	sharedSessions, sessionError := expeditionProjections.PlaySessions.SessionsScoped(earliestFrom, latestTo, scope)
-	if sessionError != nil {
-		return sessionError
+	sharedSessions := preloadedSessions
+	if !hasPreloadedSessions {
+		earliestFrom, latestTo := computeBatchPlaySpan(rowDetails)
+		var sessionError error
+		sharedSessions, sessionError = expeditionProjections.PlaySessions.SessionsScoped(earliestFrom, latestTo, scope)
+		if sessionError != nil {
+			return sessionError
+		}
 	}
 	for index := range rowDetails {
 		applyLegPlayDurations(&rowDetails[index], sharedSessions)
