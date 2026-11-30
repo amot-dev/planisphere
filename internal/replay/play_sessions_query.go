@@ -6,6 +6,15 @@ import (
 	"strings"
 
 	"planisphere/internal/core/db"
+	"planisphere/internal/sources/journal"
+)
+
+var (
+	playSessionMarkerEvents   = journal.NewEventSet(journal.EventLoadGame, journal.EventStatistics, journal.EventShutdown, journal.EventMusic)
+	playSessionPayloadEvents  = journal.NewEventSet(journal.EventStatistics, journal.EventMusic)
+	nonGameplayBoundaryEvents = journal.NewEventSet(
+		journal.EventCommander, journal.EventClearSavedGame, journal.EventNewCommander, journal.EventShutdown, journal.EventMusic,
+	)
 )
 
 type targetProfileContext struct {
@@ -21,17 +30,6 @@ func (context *targetProfileContext) markSatisfied(profileID int64) bool {
 	}
 	context.satisfiedCount++
 	return context.canEarlyExitOnFull && context.satisfiedCount >= len(context.targetIDs)
-}
-
-type markerLookaheadState struct {
-	hasOpenSession           bool
-	hasUnclosedBeforeCurrent bool
-	sourceFile               string
-	filePrefix               string
-	filePart                 int
-	lastTimePlayed           int64
-	hasTimePlayed            bool
-	lookaheadStage           int
 }
 
 func loadTargetProfileContext(queryer db.Queryer, scope ProfileScope) (targetProfileContext, error) {
@@ -74,7 +72,7 @@ func loadCareerAnchors(queryer db.Queryer, scope ProfileScope) (map[playProfileK
 		return nil, "", nil, targetError
 	}
 	query := `SELECT timestamp, COALESCE(profile_id, 0), COALESCE(commander, ''), raw_json
-		FROM journal_events WHERE event = 'Statistics'` +
+		FROM journal_events WHERE event = '` + journal.EventName(journal.EventStatistics) + `'` +
 		playSessionScopeClause(queryer, scope, "") + ` ORDER BY timestamp DESC, id DESC`
 
 	rows, queryError := queryer.Query(query)
@@ -135,7 +133,7 @@ func resolveSessionSeedStart(queryer db.Queryer, startTimestamp string, scope Pr
 			THEN f.first_timestamp ELSE j.timestamp END,
 		COALESCE(j.profile_id, 0), COALESCE(j.commander, '')
 		FROM journal_events j LEFT JOIN ingested_journals f ON f.file_name = j.source_file
-		WHERE j.event = 'LoadGame' AND j.timestamp < ?` +
+		WHERE j.event = '` + journal.EventName(journal.EventLoadGame) + `' AND j.timestamp < ?` +
 		playSessionScopeClause(queryer, scope, "j") + ` ORDER BY j.timestamp DESC, j.id DESC`
 
 	rows, queryError := queryer.Query(query, startTimestamp)
@@ -165,88 +163,31 @@ func resolveSessionSeedStart(queryer db.Queryer, startTimestamp string, scope Pr
 	return earliestSeed, rows.Err()
 }
 
-func (state *markerLookaheadState) matchesActiveFile(sourceFile string) bool {
-	if !state.hasOpenSession {
-		return false
+func decodeSessionMarkerRow(scanner rowScanner) (sessionMarkerRow, bool, error) {
+	var marker sessionMarkerRow
+	var rawEventName, rawJSON string
+	if scanError := scanner.Scan(&marker.timestamp, &rawEventName, &marker.profileID, &marker.commander, &marker.sourceFile, &rawJSON); scanError != nil {
+		return sessionMarkerRow{}, false, fmt.Errorf("scan play session marker: %w", scanError)
 	}
-	if !isDistinctJournalFile(state.sourceFile) || !isDistinctJournalFile(sourceFile) || sourceFile == state.sourceFile {
-		return true
+	eventType, knownEvent := journal.ParseEventType(rawEventName)
+	parsedTime, validTimestamp := parseOptionalTime(marker.timestamp)
+	if !knownEvent || !validTimestamp {
+		return sessionMarkerRow{}, false, nil
 	}
-	candidatePrefix, candidatePart, _ := db.ParseJournalFilenamePart(sourceFile)
-	return isRolloverPart(state.filePrefix, state.filePart, 0, candidatePrefix, max(candidatePart, 1))
-}
-
-func (state *markerLookaheadState) tryAttachRollover(sourceFile string) (string, int, bool) {
-	candidatePrefix, candidatePart, _ := db.ParseJournalFilenamePart(sourceFile)
-	normalizedPart := max(candidatePart, 1)
-	if state.hasOpenSession &&
-		isDistinctJournalFile(state.sourceFile) &&
-		isDistinctJournalFile(sourceFile) &&
-		sourceFile != state.sourceFile &&
-		isRolloverPart(state.filePrefix, state.filePart, 0, candidatePrefix, normalizedPart) {
-		state.sourceFile = sourceFile
-		state.filePart = normalizedPart
-		return candidatePrefix, normalizedPart, true
-	}
-	return candidatePrefix, normalizedPart, false
-}
-
-func (state *markerLookaheadState) recordInWindowMarker(marker sessionMarkerRow) {
-	switch marker.event {
-	case "LoadGame":
-		candidatePrefix, normalizedPart, attached := state.tryAttachRollover(marker.sourceFile)
-		if attached {
-			return
+	marker.eventType = eventType
+	marker.parsedTime = parsedTime
+	switch eventType {
+	case journal.EventStatistics:
+		marker.timePlayed, marker.hasTimePlayed = parseTimePlayed(rawJSON)
+	case journal.EventMusic:
+		var musicPayload struct {
+			MusicTrack string `json:"MusicTrack"`
 		}
-		if state.hasOpenSession {
-			state.hasUnclosedBeforeCurrent = true
-		}
-		state.hasOpenSession = true
-		state.sourceFile = marker.sourceFile
-		state.filePrefix = candidatePrefix
-		state.filePart = normalizedPart
-	case "Statistics":
-		if marker.hasTimePlayed && state.matchesActiveFile(marker.sourceFile) {
-			if state.hasTimePlayed && marker.timePlayed > state.lastTimePlayed {
-				state.hasUnclosedBeforeCurrent = false
-			}
-			state.lastTimePlayed = marker.timePlayed
-			state.hasTimePlayed = true
-		}
-	case "Shutdown", "Music":
-		if state.matchesActiveFile(marker.sourceFile) {
-			state.hasOpenSession = false
+		if json.Unmarshal([]byte(rawJSON), &musicPayload) != nil || !strings.EqualFold(strings.TrimSpace(musicPayload.MusicTrack), "MainMenu") {
+			return sessionMarkerRow{}, false, nil
 		}
 	}
-}
-
-func (state *markerLookaheadState) advanceLookahead(marker sessionMarkerRow) bool {
-	switch marker.event {
-	case "Shutdown", "Music":
-		if state.lookaheadStage == 0 && state.matchesActiveFile(marker.sourceFile) {
-			state.hasOpenSession = false
-			if !state.hasUnclosedBeforeCurrent {
-				state.lookaheadStage = 2
-				return true
-			}
-		}
-	case "LoadGame":
-		candidatePrefix, normalizedPart, attached := state.tryAttachRollover(marker.sourceFile)
-		if state.lookaheadStage == 0 && attached {
-			return false
-		}
-		// Stay at stage 1 across consecutive post-window LoadGame entries until Statistics(Time_Played) arrives.
-		state.lookaheadStage = 1
-		state.sourceFile = marker.sourceFile
-		state.filePrefix = candidatePrefix
-		state.filePart = normalizedPart
-	case "Statistics":
-		if state.lookaheadStage == 1 && marker.hasTimePlayed {
-			state.lookaheadStage = 2
-			return true
-		}
-	}
-	return false
+	return marker, true, nil
 }
 
 func loadSessionMarkers(queryer db.Queryer, startTimestamp, endTimestamp string, scope ProfileScope, scopeClause string) ([]sessionMarkerRow, string, string, error) {
@@ -256,8 +197,8 @@ func loadSessionMarkers(queryer db.Queryer, startTimestamp, endTimestamp string,
 	}
 	// Unary +event keeps SQLite walking idx_journal_events_ts in timestamp order without a temp B-Tree sort.
 	query := `SELECT timestamp, event, COALESCE(profile_id, 0), COALESCE(commander, ''), COALESCE(source_file, ''),
-		CASE WHEN event IN ('Statistics', 'Music') THEN raw_json ELSE '' END
-		FROM journal_events WHERE +event IN ('LoadGame','Statistics','Shutdown','Music')`
+		CASE WHEN event IN (` + journal.FormatSQLInClause(playSessionPayloadEvents) + `) THEN raw_json ELSE '' END
+		FROM journal_events WHERE +event IN (` + journal.FormatSQLInClause(playSessionMarkerEvents) + `)`
 	var args []any
 	if queryStart != "" {
 		query += ` AND timestamp >= ?`
@@ -275,25 +216,12 @@ func loadSessionMarkers(queryer db.Queryer, startTimestamp, endTimestamp string,
 	crossedEndTimestamp := false
 	pendingLookaheadCount := 0
 	for rows.Next() {
-		var marker sessionMarkerRow
-		var rawJSON string
-		if scanError := rows.Scan(&marker.timestamp, &marker.event, &marker.profileID, &marker.commander, &marker.sourceFile, &rawJSON); scanError != nil {
-			return nil, "", "", fmt.Errorf("scan play session marker: %w", scanError)
+		marker, keepMarker, scanError := decodeSessionMarkerRow(rows)
+		if scanError != nil {
+			return nil, "", "", scanError
 		}
-		parsedTime, validTimestamp := parseOptionalTime(marker.timestamp)
-		if !validTimestamp {
+		if !keepMarker {
 			continue
-		}
-		marker.parsedTime = parsedTime
-		if marker.event == "Statistics" {
-			marker.timePlayed, marker.hasTimePlayed = parseTimePlayed(rawJSON)
-		} else if marker.event == "Music" {
-			var musicPayload struct {
-				MusicTrack string `json:"MusicTrack"`
-			}
-			if json.Unmarshal([]byte(rawJSON), &musicPayload) != nil || !strings.EqualFold(strings.TrimSpace(musicPayload.MusicTrack), "MainMenu") {
-				continue
-			}
 		}
 
 		profileKey := makePlayProfileKey(marker.profileID, marker.commander)
@@ -313,7 +241,7 @@ func loadSessionMarkers(queryer db.Queryer, startTimestamp, endTimestamp string,
 				if profileState.hasOpenSession || profileState.hasUnclosedBeforeCurrent {
 					pendingLookaheadCount++
 				} else {
-					profileState.lookaheadStage = 2
+					profileState.lookaheadStage = lookaheadComplete
 				}
 			}
 			if pendingLookaheadCount == 0 {
@@ -321,7 +249,7 @@ func loadSessionMarkers(queryer db.Queryer, startTimestamp, endTimestamp string,
 			}
 		}
 		state := stateByProfile[profileKey]
-		if state == nil || state.lookaheadStage >= 2 {
+		if state == nil || state.lookaheadStage >= lookaheadComplete {
 			continue
 		}
 		if state.advanceLookahead(marker) {
@@ -352,7 +280,7 @@ func loadSessionMarkers(queryer db.Queryer, startTimestamp, endTimestamp string,
 func loadFileBoundsAndTruncated(queryer db.Queryer, startTimestamp, endTimestamp, scopeClause string) (map[string]journalFileMeta, []*draftPlaySession, error) {
 	subquery := `SELECT COALESCE(source_file, '') AS source_file, COALESCE(profile_id, 0) AS profile_id,
 		COALESCE(commander, '') AS commander, MAX(timestamp) AS max_timestamp,
-		MIN(CASE WHEN event NOT IN ('Music', 'Shutdown', 'Commander', 'ClearSavedGame', 'NewCommander') THEN timestamp END) AS min_gameplay_timestamp
+		MIN(CASE WHEN event NOT IN (` + journal.FormatSQLInClause(nonGameplayBoundaryEvents) + `) THEN timestamp END) AS min_gameplay_timestamp
 		FROM journal_events WHERE 1=1`
 	var args []any
 	if startTimestamp != "" {
@@ -413,9 +341,16 @@ func loadFileBoundsAndTruncated(queryer db.Queryer, startTimestamp, endTimestamp
 		if isDistinctJournalFile(sourceFile) && meta.part == 1 && minGameplayTimestamp != "" {
 			if gameplayStart, validStart := parseOptionalTime(minGameplayTimestamp); validStart {
 				candidates = append(candidates, &draftPlaySession{
-					profileKey: makePlayProfileKey(profileID, commander), profileID: profileID, commander: commander,
-					start: gameplayStart, startTimestamp: minGameplayTimestamp, end: observedEnd,
-					sourceFile: sourceFile, prefix: meta.prefix, lastPart: meta.part, continuedPart: meta.continuedPart,
+					profileKey:     makePlayProfileKey(profileID, commander),
+					profileID:      profileID,
+					commander:      commander,
+					start:          gameplayStart,
+					startTimestamp: minGameplayTimestamp,
+					end:            observedEnd,
+					sourceFile:     sourceFile,
+					prefix:         meta.prefix,
+					lastPart:       meta.part,
+					continuedPart:  meta.continuedPart,
 				})
 			}
 		}

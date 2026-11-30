@@ -2,10 +2,7 @@ package replay
 
 import (
 	"cmp"
-	"database/sql"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"math"
 	"slices"
 	"strings"
@@ -27,17 +24,6 @@ type playProfileKey struct {
 	commanderKey string
 }
 
-type sessionMarkerRow struct {
-	profileID     int64
-	timePlayed    int64
-	timestamp     string
-	event         string
-	commander     string
-	sourceFile    string
-	parsedTime    time.Time
-	hasTimePlayed bool
-}
-
 type journalFileMeta struct {
 	firstTimestamp       string
 	minGameplayTimestamp string
@@ -45,23 +31,6 @@ type journalFileMeta struct {
 	part                 int
 	continuedPart        int
 	observedEnd          time.Time
-}
-
-type draftPlaySession struct {
-	profileKey     playProfileKey
-	profileID      int64
-	timePlayed     int64
-	commander      string
-	startTimestamp string
-	sourceFile     string
-	prefix         string
-	start          time.Time
-	end            time.Time
-	closed         bool
-	hasTimePlayed  bool
-	sharedFile     bool
-	lastPart       int
-	continuedPart  int
 }
 
 type careerStatAnchor struct {
@@ -289,167 +258,13 @@ func QueryCareerPlayDurationScoped(queryer db.Queryer, scope ProfileScope) (time
 	return totalDuration + fallbackDuration, true, nil
 }
 
-func buildProfileDraftSessions(
-	queryer db.Queryer,
-	profileKey playProfileKey,
-	markers []sessionMarkerRow,
-	fileMetaByName map[string]journalFileMeta,
-	coveredFiles map[string]bool,
-) ([]*draftPlaySession, error) {
-	var drafts []*draftPlaySession
-	var current *draftPlaySession
-
-	openDraft := func(marker sessionMarkerRow, start time.Time, startTimestamp string) *draftPlaySession {
-		meta := fileMetaByName[marker.sourceFile]
-		coveredFiles[marker.sourceFile] = true
-		return &draftPlaySession{
-			profileKey:     profileKey,
-			profileID:      marker.profileID,
-			commander:      marker.commander,
-			start:          start,
-			startTimestamp: startTimestamp,
-			end:            marker.parsedTime,
-			sourceFile:     marker.sourceFile,
-			prefix:         meta.prefix,
-			lastPart:       max(meta.part, 1),
-			continuedPart:  meta.continuedPart,
-		}
-	}
-
-	attachRollover := func(fileName string) bool {
-		if current == nil || current.closed || !isDistinctJournalFile(fileName) || fileName == current.sourceFile {
-			return false
-		}
-		meta := fileMetaByName[fileName]
-		if !isRolloverPart(current.prefix, current.lastPart, current.continuedPart, meta.prefix, meta.part) {
-			return false
-		}
-		current.sourceFile = fileName
-		current.lastPart = meta.part
-		current.continuedPart = meta.continuedPart
-		coveredFiles[fileName] = true
-		return true
-	}
-
-	belongsToCurrentSession := func(fileName string) bool {
-		if current == nil || current.closed {
-			return false
-		}
-		if !isDistinctJournalFile(current.sourceFile) || !isDistinctJournalFile(fileName) || fileName == current.sourceFile {
-			return true
-		}
-		return attachRollover(fileName)
-	}
-
-	for _, marker := range markers {
-		switch marker.event {
-		case "LoadGame":
-			if attachRollover(marker.sourceFile) {
-				current.end = laterTime(current.end, marker.parsedTime)
-				continue
-			}
-			if current != nil {
-				current.sharedFile = isDistinctJournalFile(current.sourceFile) && current.sourceFile == marker.sourceFile
-				drafts = append(drafts, current)
-			}
-			current = openDraft(marker, marker.parsedTime, marker.timestamp)
-		case "Statistics":
-			if belongsToCurrentSession(marker.sourceFile) {
-				current.end = laterTime(current.end, marker.parsedTime)
-				coveredFiles[marker.sourceFile] = true
-				if marker.hasTimePlayed && !current.hasTimePlayed {
-					current.timePlayed = marker.timePlayed
-					current.hasTimePlayed = true
-				}
-			}
-		case "Shutdown", "Music":
-			if current != nil && !current.closed {
-				if belongsToCurrentSession(marker.sourceFile) {
-					current.end = laterTime(current.start, marker.parsedTime)
-					current.closed = true
-					coveredFiles[marker.sourceFile] = true
-					continue
-				}
-				// A Shutdown or Music:MainMenu from a different distinct journal file cannot close
-				// a prior unclosed session; flush the prior session as unclosed first.
-				drafts = append(drafts, current)
-				current = nil
-			}
-			if current == nil && isDistinctJournalFile(marker.sourceFile) {
-				meta := fileMetaByName[marker.sourceFile]
-				if meta.minGameplayTimestamp != "" && meta.minGameplayTimestamp < marker.timestamp {
-					if gameplayStart, valid := parseOptionalTime(meta.minGameplayTimestamp); valid {
-						current = openDraft(marker, gameplayStart, meta.minGameplayTimestamp)
-						current.end = laterTime(current.start, marker.parsedTime)
-						current.closed = true
-					}
-				}
-			}
-		}
-	}
-	if current != nil {
-		drafts = append(drafts, current)
-	}
-	if err := extendRolloverObservedEnds(queryer, drafts, fileMetaByName, coveredFiles); err != nil {
-		return nil, err
-	}
-	return drafts, nil
-}
-
-func extendRolloverObservedEnds(
-	queryer db.Queryer,
-	drafts []*draftPlaySession,
-	fileMetaByName map[string]journalFileMeta,
-	coveredFiles map[string]bool,
-) error {
-	for index, draft := range drafts {
-		if draft.closed || draft.sharedFile || !isDistinctJournalFile(draft.sourceFile) {
-			continue
-		}
-		fileName := draft.sourceFile
-		meta := fileMetaByName[fileName]
-		for {
-			coveredFiles[fileName] = true
-			draft.end = laterTime(draft.end, meta.observedEnd)
-			if draft.continuedPart <= draft.lastPart || draft.prefix == "" {
-				break
-			}
-			nextFile := fmt.Sprintf("%s.%02d.log", draft.prefix, draft.continuedPart)
-			nextMeta, exists := fileMetaByName[nextFile]
-			if !exists {
-				var lastTimestamp string
-				scanError := queryer.QueryRow(
-					`SELECT COALESCE(first_timestamp, ''), COALESCE(last_timestamp, ''), continued_part FROM ingested_journals WHERE file_name = ?`,
-					nextFile,
-				).Scan(&nextMeta.firstTimestamp, &lastTimestamp, &nextMeta.continuedPart)
-				if scanError != nil {
-					if errors.Is(scanError, sql.ErrNoRows) {
-						break
-					}
-					return fmt.Errorf("query rollover journal metadata for %s: %w", nextFile, scanError)
-				}
-				nextMeta.observedEnd, _ = parseOptionalTime(lastTimestamp)
-			}
-			if index+1 < len(drafts) && nextMeta.firstTimestamp != "" && nextMeta.firstTimestamp >= drafts[index+1].startTimestamp {
-				break
-			}
-			fileName = nextFile
-			meta = nextMeta
-			draft.lastPart = draft.continuedPart
-			draft.continuedPart = nextMeta.continuedPart
-		}
-		if index+1 < len(drafts) && draft.end.After(drafts[index+1].start) {
-			draft.end = drafts[index+1].start
-		}
-	}
-	return nil
-}
-
 func resolveProfileSessionEnds(drafts []*draftPlaySession) {
 	for index := 0; index < len(drafts); {
 		draft := drafts[index]
 		nextAnchor := -1
 		if draft.hasTimePlayed {
+			// Scan past relog sub-sessions that share an unchanged Time_Played counter;
+			// stop without anchoring if Time_Played drops across a save wipe.
 			for lookahead := index + 1; lookahead < len(drafts); lookahead++ {
 				candidate := drafts[lookahead]
 				if candidate.hasTimePlayed && candidate.timePlayed != draft.timePlayed {
@@ -476,6 +291,8 @@ func resolveProfileSessionEnds(drafts []*draftPlaySession) {
 			index = nextAnchor
 			continue
 		}
+		// Distribute unaccounted Time_Played slack greedily across unclosed sub-sessions,
+		// clamping each grant at nextStart so recovered tail time never overlaps the next session.
 		slack := time.Duration(drafts[nextAnchor].timePlayed-draft.timePlayed)*time.Second - sumObserved
 		for subIndex := index; subIndex < nextAnchor; subIndex++ {
 			subSession := drafts[subIndex]

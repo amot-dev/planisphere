@@ -1,7 +1,6 @@
 package journal_test
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
@@ -55,20 +54,6 @@ func TestPeekTimestamp(testingContext *testing.T) {
 		if actualTimestamp != testCase.expected {
 			testingContext.Errorf("%s: PeekTimestamp = %q, want %q", testCase.name, actualTimestamp, testCase.expected)
 		}
-	}
-}
-
-func TestStatisticsEventTimePlayedUnmarshal(testingContext *testing.T) {
-	rawStatisticsJSON := []byte(`{"timestamp":"2026-06-01T10:00:00Z","event":"Statistics","Exploration":{"Systems_Visited":420,"Total_Hyperspace_Jumps":512,"Time_Played":1234567}}`)
-	var statisticsEvent journal.StatisticsEvent
-	if unmarshalError := json.Unmarshal(rawStatisticsJSON, &statisticsEvent); unmarshalError != nil {
-		testingContext.Fatalf("unmarshal StatisticsEvent: %v", unmarshalError)
-	}
-	if statisticsEvent.Exploration.TimePlayed != 1234567 {
-		testingContext.Fatalf("TimePlayed = %v, want 1234567", statisticsEvent.Exploration.TimePlayed)
-	}
-	if statisticsEvent.Exploration.SystemsVisited != 420 || statisticsEvent.Exploration.TotalHyperspaceJumps != 512 {
-		testingContext.Fatalf("unexpected sibling Exploration fields: %+v", statisticsEvent.Exploration)
 	}
 }
 
