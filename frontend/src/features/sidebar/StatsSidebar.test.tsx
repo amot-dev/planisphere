@@ -107,29 +107,40 @@ describe('StatsSidebar', () => {
     expect(allTimeSectionHtml).not.toContain('Personal Carrier Tritium')
     expect(allTimeSectionHtml).not.toContain('Carrier Cost')
 
+    const controlledAllTimeSidebarStats = app.SidebarStats.createFrom({
+      expeditionId: 1,
+      status: 'active',
+      allTimeLoaded: true,
+      careerStart: '2024-01-01T00:00:00Z',
+      careerStartGalactic: '3310-01-01 00:00 UTC',
+      careerDuration: '2y 10d',
+      careerInGameDuration: '1,954h 58m',
+      allJournals: {
+        jumps: 412,
+        carrierDistanceLy: 12500,
+        carrierJumps: 28,
+      },
+    })
     const controlledAllTimeHtml = renderStatsSidebar({
       viewScope: 'allTime',
-      sidebarStats: app.SidebarStats.createFrom({
-        expeditionId: 1,
-        status: 'active',
-        allTimeLoaded: true,
-        careerStart: '2024-01-01T00:00:00Z',
-        careerStartGalactic: '3310-01-01 00:00 UTC',
-        careerDuration: '2y 10d',
-        allJournals: {
-          jumps: 412,
-          carrierDistanceLy: 12500,
-          carrierJumps: 28,
-        },
-      }),
+      sidebarStats: controlledAllTimeSidebarStats,
     })
     expect(controlledAllTimeHtml).toContain('Career Duration')
-    expect(controlledAllTimeHtml).toContain('2y 10d')
+    expect(controlledAllTimeHtml).toContain('>2y 10d</span>')
+    expect(controlledAllTimeHtml).toContain('title="In-game time: 1,954h 58m"')
     expect(controlledAllTimeHtml).toContain('Personal Carrier Operations')
     expect(controlledAllTimeHtml).not.toContain('LOG JUMP')
+
+    const controlledAllTimeInGameMarkup = renderStatsSidebar({
+      viewScope: 'allTime',
+      durationDisplayMode: 'in_game',
+      sidebarStats: controlledAllTimeSidebarStats,
+    })
+    expect(controlledAllTimeInGameMarkup).toContain('title="Calendar elapsed: 2y 10d"')
+    expect(controlledAllTimeInGameMarkup).toContain('>1,954h 58m</span>')
   })
 
-  it('renders NOT STARTED, AWAITING DEPARTURE, and active elapsed duration states in Expedition Duration', () => {
+  it('renders NOT STARTED, AWAITING DEPARTURE, and active elapsed duration states in Expedition Duration across calendar and in_game modes', () => {
     const emptyMetrics = stats.Metrics.createFrom({})
 
     const planningHtml = renderToString(
@@ -168,26 +179,43 @@ describe('StatsSidebar', () => {
     expect(stagedHtml).not.toContain('START:')
     expect(stagedHtml).not.toContain('CURRENT:')
 
+    const underwaySidebarStats = app.SidebarStats.createFrom({
+      expeditionId: 1,
+      status: 'active',
+      started: true,
+      departed: true,
+      startGalactic: '3312-01-18 12:00 UTC',
+      endIsNow: true,
+      duration: '2h 15m',
+      inGameDuration: '32h 15m',
+    })
     const underwayHtml = renderToString(
       <NavigationTelemetrySection
         viewScope="expedition"
-        sidebarStats={app.SidebarStats.createFrom({
-          expeditionId: 1,
-          status: 'active',
-          started: true,
-          departed: true,
-          startGalactic: '3312-01-18 12:00 UTC',
-          endIsNow: true,
-          duration: '2h 15m',
-        })}
+        sidebarStats={underwaySidebarStats}
         displayedMetrics={emptyMetrics}
         carrierRouteOpen={false}
+        durationDisplayMode="calendar"
       />,
     )
-    expect(underwayHtml).toContain('2h 15m')
+    expect(underwayHtml).toContain('>2h 15m</span>')
+    expect(underwayHtml).toContain('title="In-game time: 32h 15m"')
+    expect(underwayHtml).not.toContain('underline')
     expect(underwayHtml).toContain('START:')
     expect(underwayHtml).toContain('3312-01-18 12:00 UTC')
     expect(underwayHtml).toContain('CURRENT:')
     expect(underwayHtml).not.toContain('AWAITING DEPARTURE')
+
+    const expeditionInGameMarkup = renderToString(
+      <NavigationTelemetrySection
+        viewScope="expedition"
+        sidebarStats={underwaySidebarStats}
+        displayedMetrics={emptyMetrics}
+        carrierRouteOpen={false}
+        durationDisplayMode="in_game"
+      />,
+    )
+    expect(expeditionInGameMarkup).toContain('title="Calendar elapsed: 2h 15m"')
+    expect(expeditionInGameMarkup).toContain('>32h 15m</span>')
   })
 })

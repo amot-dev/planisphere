@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { createQuickShareCart } from './exportMetrics'
 import { defaultMetricsForSection } from './exportTypes'
 import { generateSelfContainedHtmlReport } from './htmlGenerator'
-import { buildSampleExportData, expandCartItem } from '../../test/fixtures/exportFixtures'
+import { buildSampleExportData, buildSamplePlaytimeExportData, expandCartItem } from '../../test/fixtures/exportFixtures'
 
 describe('htmlGenerator', () => {
   it('renders a self-contained offline HTML report with escaped titles, print rules, departure badges, and no TOC bar', () => {
@@ -119,18 +119,7 @@ describe('htmlGenerator', () => {
   })
 
   it('renders ELAPSED and IN-GAME headers, In-Game Playtime breakdown card, and Waypoints In-Game column in HTML reports', () => {
-    const baseData = buildSampleExportData()
-    const playtimeData = buildSampleExportData({
-      inGameSeconds: 45000,
-      inGameDuration: '12h 30m',
-      transitInGameSeconds: 36000,
-      transitInGameDuration: '10h 00m',
-      inSystemInGameSeconds: 9000,
-      inSystemInGameDuration: '2h 30m',
-      rowDetails: baseData.rowDetails.map((detail) =>
-        detail.rowId === 2 ? { ...detail, inGameSeconds: 11700, inGameDuration: '3h 15m' } : detail,
-      ) as typeof baseData.rowDetails,
-    })
+    const playtimeData = buildSamplePlaytimeExportData()
 
     const cartItems = [
       expandCartItem(playtimeData, { kind: 'summary', scope: { kind: 'full' }, modeGrouping: 'combined', careerDiff: 'hide' }, 'sum'),

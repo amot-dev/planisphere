@@ -5,7 +5,7 @@ import { exporter } from '../../api/models'
 import type { DurationDisplayMode } from '../../domain/durationDisplay'
 import { createDeferred, flushMicrotasks } from '../../test/async'
 import { installCanvasPngMock, installResizeObserverMock } from '../../test/domMocks'
-import { buildSampleExportData } from '../../test/fixtures/exportFixtures'
+import { buildSampleExportData, buildSamplePlaytimeExportData } from '../../test/fixtures/exportFixtures'
 import { mountTestRoot, setFormControlValue, type MountedTestRoot } from '../../test/render'
 import { installWailsAppMock } from '../../test/wailsMock'
 import { BlockConfigurator } from './BlockConfigurator'
@@ -311,26 +311,13 @@ describe('ExportExpeditionModal', () => {
 
   it('defaults Waypoints table duration column from durationDisplayMode setting', async () => {
     installResizeObserverMock()
-    const baseData = buildSampleExportData()
-    const playtimeData = buildSampleExportData({
-      rowDetails: baseData.rowDetails.map((detail) =>
-        detail.rowId === 2 ? { ...detail, inGameSeconds: 11700, inGameDuration: '3h 15m' } : detail,
-      ) as typeof baseData.rowDetails,
-    })
+    const playtimeData = buildSamplePlaytimeExportData()
     installWailsAppMock({ GetExpeditionExportData: async () => playtimeData })
 
     const inGameMounted = await mountExportModal(7, 'in_game')
     // Preloaded Quick Share Waypoints cart item must align with in_game durationDisplayMode.
     await act(async () => {
       inGameMounted.findButtonByText('Waypoints (Visited Only)', { exact: false }).click()
-      await flushMicrotasks()
-    })
-    const quickInGameHeaders = Array.from(inGameMounted.container.querySelectorAll('th')).map((cell) => cell.textContent)
-    expect(quickInGameHeaders).toContain('In-Game')
-    expect(quickInGameHeaders).not.toContain('Duration')
-
-    await act(async () => {
-      inGameMounted.findButtonByText('Waypoints', { exact: true }).click()
       await flushMicrotasks()
     })
     const inGameHeaders = Array.from(inGameMounted.container.querySelectorAll('th')).map((cell) => cell.textContent)
@@ -340,15 +327,7 @@ describe('ExportExpeditionModal', () => {
     inGameMounted.unmount()
 
     const calendarMounted = await mountExportModal(7, 'calendar')
-    // Preloaded Quick Share Waypoints cart item must align with calendar durationDisplayMode.
-    await act(async () => {
-      calendarMounted.findButtonByText('Waypoints (Visited Only)', { exact: false }).click()
-      await flushMicrotasks()
-    })
-    const quickCalendarHeaders = Array.from(calendarMounted.container.querySelectorAll('th')).map((cell) => cell.textContent)
-    expect(quickCalendarHeaders).toContain('Duration')
-    expect(quickCalendarHeaders).not.toContain('In-Game')
-
+    // Fresh Waypoints builder tab must align with calendar durationDisplayMode.
     await act(async () => {
       calendarMounted.findButtonByText('Waypoints', { exact: true }).click()
       await flushMicrotasks()

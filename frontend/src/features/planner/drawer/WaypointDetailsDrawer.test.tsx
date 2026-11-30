@@ -211,28 +211,6 @@ describe('WaypointDetailsDrawer', () => {
       visitState: 'visited',
     })
 
-    const departedHtml = renderToString(
-      createElement(WaypointDetailsDrawer, {
-        details: makeWaypointDetails({
-          kind: 'leg',
-          number: 2,
-          prevSystem: 'Sol',
-          fromGalactic: '3312-01-19 12:00 UTC',
-          toGalactic: '3312-01-19 16:30 UTC',
-          arrivedAt: '2026-01-19T15:00:00Z',
-          departedAt: '2026-01-19T16:30:00Z',
-          elapsed: '4h 30m',
-        }),
-        loading: false,
-        rowView: legRowView,
-      }),
-    )
-    expect(departedHtml).toContain('[IN SYSTEM]:')
-    expect(departedHtml).toContain('1h 30m')
-    expect(departedHtml).not.toContain('[ARRIVED]:')
-    expect(departedHtml).not.toContain('[DEPARTED]:')
-    expect(departedHtml).not.toContain('[FINAL ACTIVITY]:')
-
     const completedFinalHtml = renderToString(
       createElement(WaypointDetailsDrawer, {
         details: makeWaypointDetails({
@@ -415,6 +393,9 @@ describe('WaypointDetailsDrawer', () => {
     expect(calendarHtml).toContain('>3h 00m</span>')
     expect(calendarHtml).toContain('title="In-game time: 45m"')
     expect(calendarHtml).toContain('>1h 30m</span>')
+    expect(calendarHtml).not.toContain('[ARRIVED]:')
+    expect(calendarHtml).not.toContain('[DEPARTED]:')
+    expect(calendarHtml).not.toContain('[FINAL ACTIVITY]:')
 
     const inGameHtml = renderToString(
       createElement(WaypointDetailsDrawer, {

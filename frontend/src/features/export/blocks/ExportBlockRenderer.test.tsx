@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { buildSampleExportData } from '../../../test/fixtures/exportFixtures'
+import { buildSampleExportData, buildSamplePlaytimeExportData } from '../../../test/fixtures/exportFixtures'
 import { defaultMetricsForSection, type ExportBlockConfig } from '../exportTypes'
 import { buildHighlightsViewModel } from '../exportViewModels'
 import { ExportBlockRenderer } from './ExportBlockRenderer'
@@ -205,18 +205,7 @@ describe('ExportBlockRenderer', () => {
   })
 
   it('renders ELAPSED and IN-GAME headers, 2-row In-Game Playtime card, and Waypoints In-Game column', () => {
-    const baseData = buildSampleExportData()
-    const playtimeData = buildSampleExportData({
-      inGameSeconds: 45000,
-      inGameDuration: '12h 30m',
-      transitInGameSeconds: 36000,
-      transitInGameDuration: '10h 00m',
-      inSystemInGameSeconds: 9000,
-      inSystemInGameDuration: '2h 30m',
-      rowDetails: baseData.rowDetails.map((detail) =>
-        detail.rowId === 2 ? { ...detail, inGameSeconds: 11700, inGameDuration: '3h 15m' } : detail,
-      ) as typeof baseData.rowDetails,
-    })
+    const playtimeData = buildSamplePlaytimeExportData()
 
     const summaryMarkup = renderToStaticMarkup(
       <ExportBlockRenderer

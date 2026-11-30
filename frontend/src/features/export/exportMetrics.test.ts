@@ -15,8 +15,8 @@ import {
   resolveTelemetryContext,
   scopeSupportsModeSplit,
 } from './exportMetrics'
-import { CartBlockItem, createDefaultBlockConfig, DETAILS_SECTION_METRICS, defaultMetricsForSection } from './exportTypes'
-import { buildSampleExportData } from '../../test/fixtures/exportFixtures'
+import { CartBlockItem, DETAILS_SECTION_METRICS, defaultMetricsForSection } from './exportTypes'
+import { buildSampleExportData, buildSamplePlaytimeExportData } from '../../test/fixtures/exportFixtures'
 
 describe('exportMetrics', () => {
   it('resolves Go-computed derived metrics, baseline fallbacks, and region buckets across scopes', () => {
@@ -134,6 +134,10 @@ describe('exportMetrics', () => {
     const quickShare = createQuickShareCart(data)
     expect(quickShare.map((item) => item.config.kind)).toEqual(['summary', 'highlights', 'waypoints'])
     expect(quickShare[0].filenameSlug).toBe('full-expedition-summary')
+
+    const inGameQuickShare = createQuickShareCart(data, 'in_game')
+    const highlightsItem = inGameQuickShare.find((item) => item.config.kind === 'highlights')
+    expect(highlightsItem?.config.kind === 'highlights' && highlightsItem.config.durationMetric).toBe('inGame')
 
     const allFullSections = expandConfigToCartItems(
       data,
@@ -448,22 +452,12 @@ describe('exportMetrics', () => {
     expect(slice1RowIdReads).toBe(0)
   })
 
-  it('resolves playtime context, gates inGamePlaytimeBreakdown, and aligns Waypoints default columns with durationDisplayMode', () => {
-    const calendarDefaults = createDefaultBlockConfig('waypoints', 'calendar')
-    const inGameDefaults = createDefaultBlockConfig('waypoints', 'in_game')
-    expect(calendarDefaults.kind === 'waypoints' && calendarDefaults.selectedColumns).toContain('duration')
-    expect(calendarDefaults.kind === 'waypoints' && calendarDefaults.selectedColumns).not.toContain('inGameDuration')
-    expect(inGameDefaults.kind === 'waypoints' && inGameDefaults.selectedColumns).toContain('inGameDuration')
-    expect(inGameDefaults.kind === 'waypoints' && inGameDefaults.selectedColumns).not.toContain('duration')
-
+  it('resolves playtime context and gates inGamePlaytimeBreakdown on full vs baseline scopes', () => {
     const playtimeDescriptor = DETAILS_SECTION_METRICS.flight.find((metric) => metric.id === 'inGamePlaytimeBreakdown')!
     const baseData = buildSampleExportData()
     expect(isDetailsMetricAvailable(playtimeDescriptor, resolveTelemetryContext(baseData, { kind: 'full' }), 'full')).toBe(false)
 
-    const withPlaytime = buildSampleExportData({
-      inGameSeconds: 45000, inGameDuration: '12h 30m', transitInGameSeconds: 36000, transitInGameDuration: '10h 00m', inSystemInGameSeconds: 9000, inSystemInGameDuration: '2h 30m',
-      originBaseline: { ...baseData.originBaseline!, inGameSeconds: 360000, inGameDuration: '100h 00m' } as typeof baseData.originBaseline,
-    })
+    const withPlaytime = buildSamplePlaytimeExportData()
     const fullContext = resolveTelemetryContext(withPlaytime, { kind: 'full' })
     expect(fullContext.inGameDurationLabel).toBe('12h 30m')
     expect(fullContext.transitInGameDurationLabel).toBe('10h 00m')

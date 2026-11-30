@@ -485,3 +485,5 @@ export function buildSampleExportData(overrides: SampleExportDataOverrides = {})
     highlightsVariants: overrides.highlightsVariants ?? highlights.variants,
   }
 }
+
+export { buildSamplePlaytimeExportData } from './exportPlaytimeFixtures'

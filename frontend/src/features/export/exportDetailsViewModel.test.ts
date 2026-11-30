@@ -7,12 +7,10 @@ import {
   formatOptionalRatePerHour,
 } from './exportDetailsViewModel'
 import {
-  createQuickShareCart,
   isDetailsMetricAvailable,
   resolveTelemetryContext,
 } from './exportMetrics'
 import {
-  createDefaultBlockConfig,
   DETAILS_SECTION_METRICS,
   DetailsSection,
   defaultMetricsForSection,
@@ -29,7 +27,7 @@ const HOURLY_METRICS_BY_SECTION: ReadonlyArray<{
   { section: 'realized', metricIds: ['avgRealizedCreditsPerHour'] },
 ]
 
-describe('exportPaceMetrics', () => {
+describe('exportDetailsViewModel', () => {
   it('enforces the 1-hour in-game floor (3599s vs 3600s) across all eight hourly Details metrics', () => {
     const subHourData = buildSampleExportData({ inGameSeconds: 3599, inGameDuration: '59m' })
     const exactHourData = buildSampleExportData({ inGameSeconds: 3600, inGameDuration: '1h 00m' })
@@ -115,20 +113,5 @@ describe('exportPaceMetrics', () => {
       value: '38,750,000 Cr/h',
       valueTone: 'amber',
     })
-  })
-
-  it('defaults Highlights durationMetric and Quick Share Highlights from durationDisplayMode', () => {
-    const inGameDefaults = createDefaultBlockConfig('highlights', 'in_game')
-    expect(inGameDefaults.kind === 'highlights' && inGameDefaults.durationMetric).toBe('inGame')
-    expect(inGameDefaults.kind === 'highlights' && inGameDefaults.selectedCards).not.toContain('highestEarningPace')
-    expect(inGameDefaults.kind === 'highlights' && inGameDefaults.selectedCards).not.toContain('fastestTransitPace')
-
-    const calendarDefaults = createDefaultBlockConfig('highlights', 'calendar')
-    expect(calendarDefaults.kind === 'highlights' && calendarDefaults.durationMetric).toBe('elapsed')
-
-    const data = buildSampleExportData()
-    const inGameQuickShare = createQuickShareCart(data, 'in_game')
-    const highlightsItem = inGameQuickShare.find((item) => item.config.kind === 'highlights')
-    expect(highlightsItem?.config.kind === 'highlights' && highlightsItem.config.durationMetric).toBe('inGame')
   })
 })

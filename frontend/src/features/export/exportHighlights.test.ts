@@ -4,7 +4,10 @@ import {
   computeAllHighlightLeaderboards,
   selectHighlightCards,
 } from './exportHighlights'
-import { buildSampleExportData } from '../../test/fixtures/exportFixtures'
+import {
+  buildSampleExportData,
+  buildSamplePlaytimeExportData,
+} from '../../test/fixtures/exportFixtures'
 
 describe('exportHighlights', () => {
   it('selects canonical Go leaderboards including IN SYSTEM while excluding unvisited legs', () => {
@@ -54,7 +57,7 @@ describe('exportHighlights', () => {
   })
 
   it('routes variant toggles to highlightsVariants while preserving canonical cardId values on hydrated Wails snapshots', () => {
-    const baseData = buildSampleExportData()
+    const baseData = buildSamplePlaytimeExportData()
     const hydratedPayload = exporter.ExpeditionExport.createFrom({
       ...baseData,
       highlightsFullOrder: (baseData.highlightsFullOrder ?? []).map((board) =>
@@ -82,96 +85,56 @@ describe('exportHighlights', () => {
     expect(reusedDefault[0].entries).toHaveLength(1)
     expect(reusedDefault[0].entries[0].formattedPrimary).toBe('105,000,000 Cr [GO]')
 
-    // Switching lucrativeMetric to 'realized' selects Go variant 'mostLucrativeRealized' under canonical cardId 'mostLucrative'.
+    // Switching lucrativeMetric to 'realized' selects Go variants under canonical cardIds.
     const realizedBoards = computeAllHighlightLeaderboards(hydratedPayload, {
       lucrativeMetric: 'realized',
       distanceMetric: 'total',
-      cardIds: ['mostLucrative', 'mostJumps'],
+      cardIds: ['mostLucrative', 'mostJumps', 'highestEarningPace'],
       maxDepth: 1,
     })
     expect(realizedBoards[0].cardId).toBe('mostLucrative')
     expect(realizedBoards[0].title).toBe('Most Lucrative Leg')
     expect(realizedBoards[0].entries[0].formattedPrimary).toBe('95,000,000 Cr')
     expect(realizedBoards[1].entries[0].formattedPrimary).toBe('50 jumps')
+    expect(realizedBoards[2].cardId).toBe('highestEarningPace')
+    expect(realizedBoards[2].entries[0].formattedPrimary).toBe('14,769,231 Cr/h')
 
-    // Switching distanceMetric to 'ship' selects Go variants 'longestShipDistance' and 'shortestShipDistance'.
+    // Switching distanceMetric to 'ship' selects Go ship-distance variants under canonical cardIds.
     const shipDistanceBoards = computeAllHighlightLeaderboards(hydratedPayload, {
       distanceMetric: 'ship',
-      cardIds: ['longestDistance', 'shortestDistance'],
+      cardIds: ['longestDistance', 'shortestDistance', 'fastestTransitPace'],
       maxDepth: 2,
     })
     expect(shipDistanceBoards.map((board) => board.cardId)).toEqual([
       'longestDistance',
       'shortestDistance',
+      'fastestTransitPace',
     ])
     expect(shipDistanceBoards[0].entries[1].primaryValue).toBe(1000)
     expect(shipDistanceBoards[1].entries[0].primaryValue).toBe(600)
-  })
+    expect(shipDistanceBoards[2].entries[1].formattedPrimary).toBe('1,000.0 Ly/h')
 
-  it('routes durationMetric and pace toggles to Go variant boards while keeping canonical cardIds', () => {
-    const baseData = buildSampleExportData()
-    const paceData = buildSampleExportData({
-      rowDetails: baseData.rowDetails.map((detail) => {
-        if (detail.rowId === 2) {
-          return {
-            ...detail,
-            inGameSeconds: 7200,
-            inGameDuration: '2h 00m',
-            transitInGameSeconds: 3600,
-            transitInGameDuration: '1h 00m',
-          }
-        }
-        if (detail.rowId === 3) {
-          return {
-            ...detail,
-            inGameSeconds: 10_800,
-            inGameDuration: '3h 00m',
-            transitInGameSeconds: 7200,
-            transitInGameDuration: '2h 00m',
-          }
-        }
-        return detail
-      }) as typeof baseData.rowDetails,
-    })
-
-    const inGameDurationBoards = computeAllHighlightLeaderboards(paceData, {
+    // Switching durationMetric to 'inGame' selects 'longestInGameDuration' under canonical cardId 'longestDuration'.
+    const inGameDurationBoards = computeAllHighlightLeaderboards(hydratedPayload, {
       durationMetric: 'inGame',
       cardIds: ['longestDuration'],
       maxDepth: 2,
     })
     expect(inGameDurationBoards[0].cardId).toBe('longestDuration')
     expect(inGameDurationBoards[0].entries.map((entry) => entry.waypointNumber)).toEqual([3, 2])
-    expect(inGameDurationBoards[0].entries[0].formattedPrimary).toBe('3h 00m')
+    expect(inGameDurationBoards[0].entries[0].formattedPrimary).toBe('4h 00m')
 
-    const earningEstimated = computeAllHighlightLeaderboards(paceData, {
+    const defaultPaceBoards = computeAllHighlightLeaderboards(hydratedPayload, {
       lucrativeMetric: 'estimated',
-      cardIds: ['highestEarningPace'],
-      maxDepth: 1,
-    })
-    expect(earningEstimated[0].cardId).toBe('highestEarningPace')
-    expect(earningEstimated[0].entries[0].formattedPrimary).toBe('26,000,000 Cr/h')
-
-    const earningRealized = computeAllHighlightLeaderboards(paceData, {
-      lucrativeMetric: 'realized',
-      cardIds: ['highestEarningPace'],
-      maxDepth: 1,
-    })
-    expect(earningRealized[0].cardId).toBe('highestEarningPace')
-    expect(earningRealized[0].entries[0].formattedPrimary).toBe('24,000,000 Cr/h')
-
-    const transitTotal = computeAllHighlightLeaderboards(paceData, {
       distanceMetric: 'total',
-      cardIds: ['fastestTransitPace'],
+      cardIds: ['highestEarningPace', 'fastestTransitPace'],
       maxDepth: 2,
     })
-    expect(transitTotal[0].entries[1].formattedPrimary).toBe('1,200.0 Ly/h')
-
-    const transitShip = computeAllHighlightLeaderboards(paceData, {
-      distanceMetric: 'ship',
-      cardIds: ['fastestTransitPace'],
-      maxDepth: 2,
-    })
-    expect(transitShip[0].cardId).toBe('fastestTransitPace')
-    expect(transitShip[0].entries[1].formattedPrimary).toBe('1,000.0 Ly/h')
+    expect(defaultPaceBoards.map((board) => board.cardId)).toEqual([
+      'highestEarningPace',
+      'fastestTransitPace',
+    ])
+    expect(defaultPaceBoards[0].entries[0].formattedPrimary).toBe('16,000,000 Cr/h')
+    expect(defaultPaceBoards[1].entries[1].formattedPrimary).toBe('1,200.0 Ly/h')
   })
 })

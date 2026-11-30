@@ -44,6 +44,13 @@ function BlockConfiguratorHarness({
 }
 
 describe('BlockConfigurator', () => {
+  const clickAndFlush = async (element: HTMLElement) => {
+    await act(async () => {
+      element.click()
+      await flushMicrotasks()
+    })
+  }
+
   it('omits Custom Timeframe and keeps 24h-gated Details metrics selectable when Slice 0 is under 24h and a later slice reaches 24h', async () => {
     const baseData = buildSampleExportData()
     const sub24hFirstLegData = buildSampleExportData({
@@ -74,13 +81,6 @@ describe('BlockConfigurator', () => {
     const scopeOptionValues = Array.from(initialScopeSelect.options).map((option) => option.value)
     expect(scopeOptionValues).not.toContain('customTime')
     expect(mounted.container.textContent).not.toContain('Custom Timeframe')
-
-    const clickAndFlush = async (element: HTMLElement) => {
-      await act(async () => {
-        element.click()
-        await flushMicrotasks()
-      })
-    }
 
     await clickAndFlush(mounted.findButtonByText('Details', { exact: true }))
     const [scopeSelect, sectionSelect] = Array.from(mounted.container.querySelectorAll('select'))
@@ -130,13 +130,6 @@ describe('BlockConfigurator', () => {
       )
       await flushMicrotasks()
     })
-
-    const clickAndFlush = async (element: HTMLElement) => {
-      await act(async () => {
-        element.click()
-        await flushMicrotasks()
-      })
-    }
 
     await clickAndFlush(mounted.findButtonByText('Highlights', { exact: true }))
     expect(mounted.container.querySelector('[data-testid="highlights-metrics"]')?.textContent).toBe(
