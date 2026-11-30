@@ -31,9 +31,6 @@ func TestJournalEventTypeAndSetOperations(testingContext *testing.T) {
 	if len(RelevantEvents) != int(eventTypeCount) {
 		testingContext.Fatalf("len(RelevantEvents) = %d, want %d", len(RelevantEvents), eventTypeCount)
 	}
-	if EventName(EventShutdown) != "Shutdown" || EventName(EventMusic) != "Music" {
-		testingContext.Fatalf("expected EventShutdown/EventMusic names, got %q/%q", EventName(EventShutdown), EventName(EventMusic))
-	}
 	if _, found := ParseEventType("FuelScoop"); found {
 		testingContext.Fatalf("expected non-relevant event FuelScoop not to parse")
 	}

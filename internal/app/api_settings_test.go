@@ -63,8 +63,27 @@ func TestExternalLinksSettings(testingContext *testing.T) {
 	if reloadError != nil ||
 		reloadedSettings.ExternalLinkInara != settings.ExternalLinkOff ||
 		reloadedSettings.ExternalLinkEDSM != settings.ExternalLinkOn ||
-		reloadedSettings.ExternalLinkGEC != settings.ExternalLinkOff {
+		reloadedSettings.ExternalLinkGEC != settings.ExternalLinkOff ||
+		reloadedSettings.DurationDisplayMode != "calendar" {
 		testingContext.Fatalf("GetSettings after SetExternalLinks: settings=%+v err=%v", reloadedSettings, reloadError)
+	}
+
+	eventsRecorder.Reset()
+	if invalidModeError := testApp.SetDurationDisplayMode("invalid"); invalidModeError == nil {
+		testingContext.Fatal("expected error for invalid duration display mode")
+	}
+	if eventsRecorder.CountDomain("settings") != 0 {
+		testingContext.Fatalf("expected no settings emission on invalid duration display mode, got %v", eventsRecorder.Domains())
+	}
+	if setModeError := testApp.SetDurationDisplayMode("in_game"); setModeError != nil {
+		testingContext.Fatalf("SetDurationDisplayMode(in_game): %v", setModeError)
+	}
+	durationSettings, durationError := testApp.GetSettings()
+	if durationError != nil || durationSettings.DurationDisplayMode != "in_game" {
+		testingContext.Fatalf("updated DurationDisplayMode = %q err=%v, want in_game", durationSettings.DurationDisplayMode, durationError)
+	}
+	if !slices.Contains(eventsRecorder.Domains(), "settings") {
+		testingContext.Fatalf("expected SetDurationDisplayMode to emit settings domain, got %v", eventsRecorder.Domains())
 	}
 }
 

@@ -25,8 +25,11 @@ func TestImportEDDiscoveryDB(t *testing.T) {
 			{ID: 2, TravelLogID: 1, EventType: "LoadGame", EventData: `{"timestamp":"2026-01-18T19:05:00Z","event":"LoadGame","Commander":"CmdrOne","FID":"F001","Ship":"mandalay"}`},
 			{ID: 3, TravelLogID: 1, EventType: "FSDJump", EventData: `{"timestamp":"2026-01-18T19:20:00Z","event":"FSDJump","StarSystem":"Alpha Centauri","SystemAddress":1002,"StarPos":[0,0,100],"JumpDist":4.3}`},
 			{ID: 4, TravelLogID: 1, EventType: "Music", EventData: `{"timestamp":"2026-01-18T19:25:00Z","event":"Music","MusicTrack":"Exploration"}`},
-			{ID: 5, TravelLogID: 2, EventType: "Commander", EventData: `{"timestamp":"2026-01-19T20:00:00Z","event":"Commander","Commander":"CmdrTwo","FID":"F002"}`},
-			{ID: 6, TravelLogID: 2, EventType: "FSDJump", EventData: `{"timestamp":"2026-01-19T20:30:00Z","event":"FSDJump","StarSystem":"Colonia","SystemAddress":2001,"StarPos":[100,200,300]}`},
+			{ID: 5, TravelLogID: 1, EventType: "Music", EventData: `{"timestamp":"2026-01-18T19:26:00Z","event":"Music","MusicTrack":"MainMenu_Extra"}`},
+			{ID: 6, TravelLogID: 1, EventType: "Music", EventData: `{"timestamp":"2026-01-18T19:27:00Z","event":"Music","MusicTrack":"MainMenu"}`},
+			{ID: 7, TravelLogID: 1, EventType: "Shutdown", EventData: `{"timestamp":"2026-01-18T19:28:00Z","event":"Shutdown"}`},
+			{ID: 8, TravelLogID: 2, EventType: "Commander", EventData: `{"timestamp":"2026-01-19T20:00:00Z","event":"Commander","Commander":"CmdrTwo","FID":"F002"}`},
+			{ID: 9, TravelLogID: 2, EventType: "FSDJump", EventData: `{"timestamp":"2026-01-19T20:30:00Z","event":"FSDJump","StarSystem":"Colonia","SystemAddress":2001,"StarPos":[100,200,300]}`},
 		},
 	})
 
@@ -46,58 +49,69 @@ func TestImportEDDiscoveryDB(t *testing.T) {
 	if !progressCalled {
 		t.Fatal("expected onProgress to be called")
 	}
-	// Total filtered events should be 5 (excluding 'Music')
-	if lastTotal != 5 {
-		t.Fatalf("expected total 5, got %d", lastTotal)
+	// Total SQL-matched events should be 8 (Exploration Music is filtered out in SQL; MainMenu_Extra passes SQL LIKE '%MainMenu%' and is filtered out by journal.ParseLine).
+	if lastTotal != 8 {
+		t.Fatalf("expected total 8, got %d", lastTotal)
 	}
-	if importResult.LinesRead != 5 {
-		t.Fatalf("expected 5 lines read, got %d", importResult.LinesRead)
+	if importResult.LinesRead != 8 {
+		t.Fatalf("expected 8 lines read, got %d", importResult.LinesRead)
 	}
 	if importResult.FilesScanned != 2 {
 		t.Fatalf("expected 2 files scanned, got %d", importResult.FilesScanned)
 	}
 
-	// Verify all 5 events in journal_events have the correct commander set,
+	// Verify all 7 persisted events in journal_events have the expected commander, FID, profile, and UID attribution,
 	// especially event 1 (Location) which arrived before LoadGame in file 1.
-	rows, err := destConn.Query(`SELECT event, commander FROM journal_events ORDER BY timestamp ASC`)
+	rows, err := destConn.Query(`SELECT event, event_uid, COALESCE(commander, ''), fid, profile_id FROM journal_events ORDER BY timestamp ASC`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer rows.Close()
 
-	expectedCommanders := []struct {
+	expectedMainMenuUID := journal.ComputeUID("2026-01-18T19:27:00Z", "Music", "mainmenu")
+	expectedShutdownUID := journal.ComputeUID("2026-01-18T19:28:00Z", "Shutdown")
+	expectedRows := []struct {
 		event     string
 		commander string
+		fid       string
+		eventUID  string
 	}{
-		{"Location", "CmdrOne"},
-		{"LoadGame", "CmdrOne"},
-		{"FSDJump", "CmdrOne"},
-		{"Commander", "CmdrTwo"},
-		{"FSDJump", "CmdrTwo"},
+		{event: "Location", commander: "CmdrOne", fid: "F001"},
+		{event: "LoadGame", commander: "CmdrOne", fid: "F001"},
+		{event: "FSDJump", commander: "CmdrOne", fid: "F001"},
+		{event: "Music", commander: "CmdrOne", fid: "F001", eventUID: expectedMainMenuUID},
+		{event: "Shutdown", commander: "CmdrOne", fid: "F001", eventUID: expectedShutdownUID},
+		{event: "Commander", commander: "CmdrTwo", fid: "F002"},
+		{event: "FSDJump", commander: "CmdrTwo", fid: "F002"},
 	}
 
 	index := 0
 	for rows.Next() {
-		var eventRow, commander sql.NullString
-		if err := rows.Scan(&eventRow, &commander); err != nil {
+		var eventRow, eventUID, commander, frontierID sql.NullString
+		var profileID int64
+		if err := rows.Scan(&eventRow, &eventUID, &commander, &frontierID, &profileID); err != nil {
 			t.Fatal(err)
 		}
-		if index >= len(expectedCommanders) {
+		if index >= len(expectedRows) {
 			t.Fatalf("extra row returned: %s, %s", eventRow.String, commander.String)
 		}
-		if eventRow.String != expectedCommanders[index].event {
-			t.Errorf("row %d: expected event %s, got %s", index, expectedCommanders[index].event, eventRow.String)
+		expected := expectedRows[index]
+		if eventRow.String != expected.event {
+			t.Errorf("row %d: expected event %s, got %s", index, expected.event, eventRow.String)
 		}
-		if commander.String != expectedCommanders[index].commander {
-			t.Errorf("row %d (%s): expected commander %s, got %s", index, eventRow.String, expectedCommanders[index].commander, commander.String)
+		if commander.String != expected.commander || frontierID.String != expected.fid || profileID <= 0 {
+			t.Errorf("row %d (%s): attribution = (%q, %q, profile=%d), want (%q, %q, >0)", index, eventRow.String, commander.String, frontierID.String, profileID, expected.commander, expected.fid)
+		}
+		if expected.eventUID != "" && eventUID.String != expected.eventUID {
+			t.Errorf("row %d (%s): expected event_uid %q, got %q", index, eventRow.String, expected.eventUID, eventUID.String)
 		}
 		index++
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatalf("iterate journal_events: %v", err)
 	}
-	if index != len(expectedCommanders) {
-		t.Fatalf("expected %d rows, got %d", len(expectedCommanders), index)
+	if index != len(expectedRows) {
+		t.Fatalf("expected %d rows, got %d", len(expectedRows), index)
 	}
 
 	// Verify commanders table
@@ -124,7 +138,7 @@ func TestImportEDDiscoveryDB(t *testing.T) {
 	if len(commanders) != 2 {
 		t.Fatalf("expected 2 commanders, got %d", len(commanders))
 	}
-	if commanders[0].name != "CmdrOne" || commanders[0].fid != "F001" || commanders[0].firstSeen != "2026-01-18T19:00:00Z" || commanders[0].lastSeen != "2026-01-18T19:20:00Z" {
+	if commanders[0].name != "CmdrOne" || commanders[0].fid != "F001" || commanders[0].firstSeen != "2026-01-18T19:00:00Z" || commanders[0].lastSeen != "2026-01-18T19:28:00Z" {
 		t.Errorf("unexpected CmdrOne record: %+v", commanders[0])
 	}
 	if commanders[1].name != "CmdrTwo" || commanders[1].fid != "F002" || commanders[1].firstSeen != "2026-01-19T20:00:00Z" || commanders[1].lastSeen != "2026-01-19T20:30:00Z" {
@@ -237,63 +251,5 @@ func TestImportProgressSuppressesCompleteOnFailure(testingContext *testing.T) {
 	}
 	if len(succeededStages) == 0 || succeededStages[len(succeededStages)-1] != "Complete" {
 		testingContext.Fatalf("expected final progress stage Complete on success, got %v", succeededStages)
-	}
-}
-
-func TestImportEDDiscoverySessionExitEvents(testingContext *testing.T) {
-	eddPath := eddtest.BuildArchive(testingContext, eddtest.ArchiveSeed{
-		FileName: "EDDSessionExits.sqlite",
-		TravelLogs: []eddtest.TravelLogSeed{
-			{ID: 1, Name: "Journal.2026-06-05T100000.01.log", Path: "/logs/Journal.2026-06-05T100000.01.log"},
-		},
-		Entries: []eddtest.JournalEntrySeed{
-			{ID: 1, TravelLogID: 1, EventType: "LoadGame", EventData: `{"timestamp":"2026-06-05T10:00:00Z","event":"LoadGame","Commander":"CmdrEDD","FID":"F555","Ship":"Mandalay","Odyssey":true}`},
-			{ID: 2, TravelLogID: 1, EventType: "Location", EventData: `{"timestamp":"2026-06-05T10:01:00Z","event":"Location","StarSystem":"Sol","SystemAddress":1001,"StarPos":[0,0,0]}`},
-			{ID: 3, TravelLogID: 1, EventType: "Music", EventData: `{"timestamp":"2026-06-05T10:05:00Z","event":"Music","MusicTrack":"Exploration"}`},
-			{ID: 4, TravelLogID: 1, EventType: "Music", EventData: `{"timestamp":"2026-06-05T10:06:00Z","event":"Music","MusicTrack":"NoTrack"}`},
-			{ID: 5, TravelLogID: 1, EventType: "Music", EventData: `{"timestamp":"2026-06-05T10:07:00Z","event":"Music","MusicTrack":"MainMenu_Extra"}`},
-			{ID: 6, TravelLogID: 1, EventType: "Music", EventData: `{"timestamp":"2026-06-05T10:10:00Z","event":"Music","MusicTrack":"MainMenu"}`},
-			{ID: 7, TravelLogID: 1, EventType: "Shutdown", EventData: `{"timestamp":"2026-06-05T10:11:00Z","event":"Shutdown"}`},
-		},
-	})
-
-	destConn := dbtest.OpenMemory(testingContext)
-	importResult, importError := eddiscovery.Import(context.Background(), journal.NewIngester(destConn), eddPath, nil)
-	if importError != nil {
-		testingContext.Fatalf("Import failed: %v", importError)
-	}
-	// Exploration and NoTrack Music rows are filtered out in SQL; MainMenu_Extra is filtered out by journal.ParseLine.
-	if importResult.LinesRead != 5 {
-		testingContext.Fatalf("LinesRead = %d, want 5", importResult.LinesRead)
-	}
-
-	rows, queryError := destConn.Query(`SELECT event, COALESCE(commander, ''), timestamp FROM journal_events ORDER BY timestamp ASC, id ASC`)
-	if queryError != nil {
-		testingContext.Fatal(queryError)
-	}
-	defer rows.Close()
-
-	type importedRow struct {
-		eventName, commanderName, timestamp string
-	}
-	var actualRows []importedRow
-	for rows.Next() {
-		var row importedRow
-		if scanError := rows.Scan(&row.eventName, &row.commanderName, &row.timestamp); scanError != nil {
-			testingContext.Fatal(scanError)
-		}
-		actualRows = append(actualRows, row)
-	}
-	if rowsError := rows.Err(); rowsError != nil {
-		testingContext.Fatal(rowsError)
-	}
-	expectedRows := []importedRow{
-		{"LoadGame", "CmdrEDD", "2026-06-05T10:00:00Z"},
-		{"Location", "CmdrEDD", "2026-06-05T10:01:00Z"},
-		{"Music", "CmdrEDD", "2026-06-05T10:10:00Z"},
-		{"Shutdown", "CmdrEDD", "2026-06-05T10:11:00Z"},
-	}
-	if !slices.Equal(actualRows, expectedRows) {
-		testingContext.Fatalf("imported rows = %+v, want %+v", actualRows, expectedRows)
 	}
 }

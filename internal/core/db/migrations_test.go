@@ -31,6 +31,7 @@ func TestMigrateIdempotency(t *testing.T) {
 		"disconnect_events_v10",
 		"commander_profiles_v13",
 		"single_expedition_commander_v14",
+		"session_events_v14",
 	}
 
 	for _, key := range expectedKeys {

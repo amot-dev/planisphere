@@ -122,10 +122,7 @@ func TestWaypointDetailsAndBatchPlayDurationsAdditiveEquality(testingContext *te
 		testingContext.Fatalf("BuildPlan: %v", planError)
 	}
 
-	originBatch, legsBatch, batchError := expedition.DetailsBatch(databaseConnection, planView, proj)
-	if batchError != nil {
-		testingContext.Fatalf("DetailsBatch: %v", batchError)
-	}
+	originBatch, legsBatch := assertBatchMatchesIndividualDetails(testingContext, databaseConnection, planView, proj)
 	if originBatch == nil || originBatch.InGameSeconds == nil || *originBatch.InGameSeconds != 3600 || originBatch.InGameDuration != "1h 00m" {
 		testingContext.Fatalf("unexpected origin baseline play duration: %+v", originBatch)
 	}
@@ -134,23 +131,18 @@ func TestWaypointDetailsAndBatchPlayDurationsAdditiveEquality(testingContext *te
 	}
 
 	// Leg #2 (Acamar): transit 11:00->11:40 (40m = 2400s), in-system 11:40->12:00 (20m) + 09:00->09:30 (30m) = 50m (3000s), full = 90m (5400s).
-	acamarSingle, singleErr := expedition.Details(databaseConnection, legsBatch[0].RowID, proj)
-	if singleErr != nil {
-		testingContext.Fatalf("Details(Acamar): %v", singleErr)
+	acamarLeg := legsBatch[0]
+	if acamarLeg.TransitElapsed != "0h 40m" {
+		testingContext.Errorf("Acamar TransitElapsed = %q, want 0h 40m", acamarLeg.TransitElapsed)
 	}
-	for label, leg := range map[string]expedition.WaypointDetails{"Details": acamarSingle, "DetailsBatch": legsBatch[0]} {
-		if leg.TransitElapsed != "0h 40m" {
-			testingContext.Errorf("%s Acamar TransitElapsed = %q, want 0h 40m", label, leg.TransitElapsed)
-		}
-		if leg.TransitInGameSeconds == nil || *leg.TransitInGameSeconds != 2400 || leg.TransitInGameDuration != "40m" {
-			testingContext.Errorf("%s Acamar TransitInGame = (%v, %q), want (2400, 40m)", label, leg.TransitInGameSeconds, leg.TransitInGameDuration)
-		}
-		if leg.InSystemInGameSeconds == nil || *leg.InSystemInGameSeconds != 3000 || leg.InSystemInGameDuration != "50m" {
-			testingContext.Errorf("%s Acamar InSystemInGame = (%v, %q), want (3000, 50m)", label, leg.InSystemInGameSeconds, leg.InSystemInGameDuration)
-		}
-		if leg.InGameSeconds == nil || *leg.InGameSeconds != *leg.TransitInGameSeconds+*leg.InSystemInGameSeconds || leg.InGameDuration != "1h 30m" {
-			testingContext.Errorf("%s Acamar Full InGame = (%v, %q), want exact additive 5400 / 1h 30m", label, leg.InGameSeconds, leg.InGameDuration)
-		}
+	if acamarLeg.TransitInGameSeconds == nil || *acamarLeg.TransitInGameSeconds != 2400 || acamarLeg.TransitInGameDuration != "40m" {
+		testingContext.Errorf("Acamar TransitInGame = (%v, %q), want (2400, 40m)", acamarLeg.TransitInGameSeconds, acamarLeg.TransitInGameDuration)
+	}
+	if acamarLeg.InSystemInGameSeconds == nil || *acamarLeg.InSystemInGameSeconds != 3000 || acamarLeg.InSystemInGameDuration != "50m" {
+		testingContext.Errorf("Acamar InSystemInGame = (%v, %q), want (3000, 50m)", acamarLeg.InSystemInGameSeconds, acamarLeg.InSystemInGameDuration)
+	}
+	if acamarLeg.InGameSeconds == nil || *acamarLeg.InGameSeconds != *acamarLeg.TransitInGameSeconds+*acamarLeg.InSystemInGameSeconds || acamarLeg.InGameDuration != "1h 30m" {
+		testingContext.Errorf("Acamar Full InGame = (%v, %q), want exact additive 5400 / 1h 30m", acamarLeg.InGameSeconds, acamarLeg.InGameDuration)
 	}
 
 	// Leg #3 (Colonia active unvisited): transit 09:30->09:50 (20m = 1200s), no in-system split yet.

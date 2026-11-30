@@ -122,14 +122,6 @@ func TestWithTxRollbackOnPanic(t *testing.T) {
 func TestMigrateSessionEventsV14ResetsOffsetsAndIsIdempotent(testingContext *testing.T) {
 	databaseConnection := dbtest.OpenMemory(testingContext)
 
-	initialMigrationFlag, flagError := getSettingForTest(databaseConnection, "session_events_v14")
-	if flagError != nil {
-		testingContext.Fatalf("getSettingForTest(session_events_v14): %v", flagError)
-	}
-	if initialMigrationFlag != "1" {
-		testingContext.Fatalf("session_events_v14 setting = %q, want 1", initialMigrationFlag)
-	}
-
 	if _, seedError := databaseConnection.Exec(`
 		INSERT INTO ingested_journals
 			(file_name, file_path, byte_offset, line_count, file_size, events_stored, first_timestamp, last_timestamp, updated_at)

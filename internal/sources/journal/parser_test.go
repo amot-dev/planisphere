@@ -85,3 +85,108 @@ func TestParseLineSellOrganicDataCanonicalUID(testingContext *testing.T) {
 		testingContext.Fatalf("expected identical canonical UID for SellOrganicData across whitespace differences, got %s vs %s", rawJournalEvent.UID, eddJournalEvent.UID)
 	}
 }
+
+func TestPeekTimestamp(testingContext *testing.T) {
+	testCases := []struct {
+		name     string
+		rawLine  []byte
+		expected string
+	}{
+		{
+			name:     "standard journal line",
+			rawLine:  []byte(`{"timestamp":"2026-06-01T14:22:33Z","event":"FuelScoop","Scooped":2.5}`),
+			expected: "2026-06-01T14:22:33Z",
+		},
+		{
+			name:     "utf8 bom and flexible whitespace",
+			rawLine:  []byte("\xef\xbb\xbf  { \"timestamp\" : \"2026-06-01T14:22:33Z\" , \"event\" : \"Shutdown\" } \r\n"),
+			expected: "2026-06-01T14:22:33Z",
+		},
+		{
+			name:     "missing timestamp field",
+			rawLine:  []byte(`{"event":"Shutdown"}`),
+			expected: "",
+		},
+		{
+			name:     "non-string timestamp value",
+			rawLine:  []byte(`{"timestamp":null,"event":"Shutdown"}`),
+			expected: "",
+		},
+		{
+			name:     "non-json line",
+			rawLine:  []byte(`not a json object`),
+			expected: "",
+		},
+		{
+			name:     "timestamp literal inside earlier string value",
+			rawLine:  []byte(`{"note":"see \"timestamp\"","timestamp":"2026-06-01T15:00:00Z","event":"FuelScoop"}`),
+			expected: "2026-06-01T15:00:00Z",
+		},
+		{
+			name:     "json unicode escape inside timestamp value",
+			rawLine:  []byte(`{"timestamp":"2026-06-01T15:00:00\u005a","event":"FuelScoop"}`),
+			expected: "2026-06-01T15:00:00Z",
+		},
+	}
+
+	for _, testCase := range testCases {
+		actualTimestamp := journal.PeekTimestamp(testCase.rawLine)
+		if actualTimestamp != testCase.expected {
+			testingContext.Errorf("%s: PeekTimestamp = %q, want %q", testCase.name, actualTimestamp, testCase.expected)
+		}
+	}
+}
+
+func TestParseLineSessionExitAndMusicFilters(testingContext *testing.T) {
+	testCases := []struct {
+		name     string
+		rawLine  string
+		wantKeep bool
+		wantType journal.EventType
+		wantUID  string
+	}{
+		{
+			name:     "Music Exploration ignored",
+			rawLine:  `{"timestamp":"2026-06-02T18:05:00Z","event":"Music","MusicTrack":"Exploration"}`,
+			wantKeep: false,
+		},
+		{
+			name:     "Music NoTrack ignored",
+			rawLine:  `{"timestamp":"2026-06-02T18:10:00Z","event":"Music","MusicTrack":"NoTrack"}`,
+			wantKeep: false,
+		},
+		{
+			name:     "Music MainMenu kept with canonical UID",
+			rawLine:  `{"timestamp":"2026-06-02T18:15:00Z","event":"Music","MusicTrack":"MainMenu"}`,
+			wantKeep: true,
+			wantType: journal.EventMusic,
+			wantUID:  journal.ComputeUID("2026-06-02T18:15:00Z", "Music", "mainmenu"),
+		},
+		{
+			name:     "Shutdown kept with canonical UID",
+			rawLine:  `{"timestamp":"2026-06-02T18:16:00Z","event":"Shutdown"}`,
+			wantKeep: true,
+			wantType: journal.EventShutdown,
+			wantUID:  journal.ComputeUID("2026-06-02T18:16:00Z", "Shutdown"),
+		},
+	}
+
+	for _, testCase := range testCases {
+		parsedEvent, gotKeep, parseError := journal.ParseLine([]byte(testCase.rawLine), "Journal.test.log")
+		if parseError != nil {
+			testingContext.Fatalf("%s: unexpected ParseLine error: %v", testCase.name, parseError)
+		}
+		if gotKeep != testCase.wantKeep {
+			testingContext.Fatalf("%s: got keep=%v, want %v", testCase.name, gotKeep, testCase.wantKeep)
+		}
+		if !testCase.wantKeep {
+			continue
+		}
+		if parsedEvent.Type != testCase.wantType {
+			testingContext.Errorf("%s: got EventType=%v, want %v", testCase.name, parsedEvent.Type, testCase.wantType)
+		}
+		if parsedEvent.UID != testCase.wantUID {
+			testingContext.Errorf("%s: got UID=%q, want %q", testCase.name, parsedEvent.UID, testCase.wantUID)
+		}
+	}
+}

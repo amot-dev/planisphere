@@ -292,6 +292,9 @@ func TestTimeRangeStatsClosedWindowRevisionWatermark(testingContext *testing.T) 
 		{events: journal.NewEventSet(journal.EventScan, journal.EventSAAScanComplete), timestamp: "2026-01-18T20:10:00Z"},
 		{events: journal.NewEventSet(journal.EventScanOrganic), timestamp: "2026-01-18T20:20:00Z"},
 		{events: journal.NewEventSet(journal.EventCommander, journal.EventLoadGame), timestamp: "2026-01-18T20:21:00Z"},
+		{events: journal.NewEventSet(journal.EventStatistics), timestamp: "2026-01-18T20:21:10Z"},
+		{events: journal.NewEventSet(journal.EventMusic), timestamp: "2026-01-18T20:21:20Z"},
+		{events: journal.NewEventSet(journal.EventShutdown), timestamp: "2026-01-18T20:21:30Z"},
 	}
 	for _, batch := range forwardBatches {
 		eventBus.PublishJournalSince(batch.events, batch.timestamp)
@@ -319,11 +322,28 @@ func TestTimeRangeStatsClosedWindowRevisionWatermark(testingContext *testing.T) 
 			expectedTelemetryRevision, gotTelemetry)
 	}
 
-	// AppExpeditionModesChanged advances TelemetryRevision while preserving ClosedWindowRevision.
+	// AppExpeditionModesChanged and AppPlaySessionBoundsChanged advance TelemetryRevision
+	// while preserving ClosedWindowRevision and highWaterTimestamp.
 	eventBus.PublishApp(events.AppExpeditionModesChanged)
 	expectedTelemetryRevision++
 	if timeRangeStats.ClosedWindowRevision() != 1 || timeRangeStats.TelemetryRevision() != expectedTelemetryRevision {
 		testingContext.Fatalf("expected AppExpeditionModesChanged to keep ClosedWindowRevision=1 and set TelemetryRevision=%d, got closed=%d telemetry=%d",
+			expectedTelemetryRevision, timeRangeStats.ClosedWindowRevision(), timeRangeStats.TelemetryRevision())
+	}
+	eventBus.Publish(projection.Triggers{
+		App:               events.NewAppSet(events.AppPlaySessionBoundsChanged),
+		EarliestTimestamp: "2026-01-18T20:35:00Z",
+		LatestTimestamp:   "2026-01-18T20:35:00Z",
+	})
+	expectedTelemetryRevision++
+	if timeRangeStats.ClosedWindowRevision() != 1 || timeRangeStats.TelemetryRevision() != expectedTelemetryRevision {
+		testingContext.Fatalf("expected AppPlaySessionBoundsChanged to keep ClosedWindowRevision=1 and set TelemetryRevision=%d, got closed=%d telemetry=%d",
+			expectedTelemetryRevision, timeRangeStats.ClosedWindowRevision(), timeRangeStats.TelemetryRevision())
+	}
+	eventBus.PublishJournalSince(journal.NewEventSet(journal.EventFSDJump), "2026-01-18T20:29:00Z")
+	expectedTelemetryRevision++
+	if timeRangeStats.ClosedWindowRevision() != 1 || timeRangeStats.TelemetryRevision() != expectedTelemetryRevision {
+		testingContext.Fatalf("expected forward batch at 20:29:00Z after AppPlaySessionBoundsChanged to keep ClosedWindowRevision=1 and set TelemetryRevision=%d, got closed=%d telemetry=%d",
 			expectedTelemetryRevision, timeRangeStats.ClosedWindowRevision(), timeRangeStats.TelemetryRevision())
 	}
 
@@ -332,8 +352,12 @@ func TestTimeRangeStatsClosedWindowRevisionWatermark(testingContext *testing.T) 
 		testingContext.Helper()
 		trigger()
 		expectedRevision++
+		expectedTelemetryRevision++
 		if gotRevision := timeRangeStats.ClosedWindowRevision(); gotRevision != expectedRevision {
 			testingContext.Fatalf("%s: expected ClosedWindowRevision %d, got %d", label, expectedRevision, gotRevision)
+		}
+		if gotTelemetry := timeRangeStats.TelemetryRevision(); gotTelemetry != expectedTelemetryRevision {
+			testingContext.Fatalf("%s: expected TelemetryRevision %d, got %d", label, expectedTelemetryRevision, gotTelemetry)
 		}
 	}
 
@@ -342,6 +366,9 @@ func TestTimeRangeStatsClosedWindowRevisionWatermark(testingContext *testing.T) 
 	})
 	assertIncrement("backfilled ShipyardSwap without metric triggers", func() {
 		eventBus.PublishJournalRange(journal.NewEventSet(journal.EventShipyardSwap), "2026-01-18T20:26:00Z", "2026-01-18T20:26:00Z")
+	})
+	assertIncrement("out-of-order Shutdown backfill", func() {
+		eventBus.PublishJournalRange(journal.NewEventSet(journal.EventShutdown), "2026-01-18T20:27:00Z", "2026-01-18T20:27:00Z")
 	})
 	assertIncrement("SellOrganicData", func() {
 		eventBus.PublishJournalSince(journal.NewEventSet(journal.EventSellOrganicData), "2026-01-18T20:30:00Z")
@@ -457,42 +484,5 @@ func TestTimeRangeSectionDirectComputeMatchesCompositeSummary(testingContext *te
 		realizationMetrics != composite.Realization {
 		testingContext.Fatalf("section Compute mismatch against composite: travel=%+v carto=%+v exo=%+v real=%+v composite=%+v",
 			travelMetrics, cartoMetrics, exoMetrics, realizationMetrics, composite)
-	}
-}
-
-func TestTimeRangeSessionEventsAdvanceTelemetryAndClosedRevisions(testingContext *testing.T) {
-	lines := []string{
-		`{"timestamp":"2026-01-18T19:00:00Z","event":"LoadGame","Commander":"CmdrTest","FID":"F1","Ship":"mandalay","Odyssey":true}`,
-		`{"timestamp":"2026-01-18T19:10:00Z","event":"FSDJump","StarSystem":"RevSys","SystemAddress":4004,"StarPos":[10,0,0],"JumpDist":10.0}`,
-	}
-	harness := newTimeRangeStatsHarness(testingContext, lines, nil)
-	eventBus := harness.bus
-	timeRangeStats := harness.timeRangeStats
-
-	for _, testCase := range []struct {
-		eventType journal.EventType
-		forwardTS string
-	}{
-		{journal.EventStatistics, "2026-01-18T19:20:00Z"},
-		{journal.EventMusic, "2026-01-18T19:30:00Z"},
-		{journal.EventShutdown, "2026-01-18T19:40:00Z"},
-	} {
-		beforeTelemetry, beforeClosed := timeRangeStats.TelemetryRevision(), timeRangeStats.ClosedWindowRevision()
-		eventBus.PublishJournalRange(journal.NewEventSet(testCase.eventType), testCase.forwardTS, testCase.forwardTS)
-		if timeRangeStats.TelemetryRevision() != beforeTelemetry+1 || timeRangeStats.ClosedWindowRevision() != beforeClosed {
-			testingContext.Fatalf("forward %s: telemetry %d->%d, closed %d->%d",
-				journal.EventName(testCase.eventType), beforeTelemetry, timeRangeStats.TelemetryRevision(), beforeClosed, timeRangeStats.ClosedWindowRevision())
-		}
-	}
-
-	beforeTelemetry, beforeClosed := timeRangeStats.TelemetryRevision(), timeRangeStats.ClosedWindowRevision()
-	eventBus.Publish(projection.Triggers{App: events.NewAppSet(events.AppPlaySessionBoundsChanged), EarliestTimestamp: "2026-01-18T19:50:00Z", LatestTimestamp: "2026-01-18T19:50:00Z"})
-	if timeRangeStats.TelemetryRevision() != beforeTelemetry+1 || timeRangeStats.ClosedWindowRevision() != beforeClosed {
-		testingContext.Fatalf("AppPlaySessionBoundsChanged: telemetry %d->%d, closed %d->%d", beforeTelemetry, timeRangeStats.TelemetryRevision(), beforeClosed, timeRangeStats.ClosedWindowRevision())
-	}
-	eventBus.PublishJournalRange(journal.NewEventSet(journal.EventShutdown), "2026-01-18T19:15:00Z", "2026-01-18T19:15:00Z")
-	if timeRangeStats.TelemetryRevision() != beforeTelemetry+2 || timeRangeStats.ClosedWindowRevision() != beforeClosed+1 {
-		testingContext.Fatalf("out-of-order Shutdown backfill: telemetry %d->%d, closed %d->%d",
-			beforeTelemetry+1, timeRangeStats.TelemetryRevision(), beforeClosed, timeRangeStats.ClosedWindowRevision())
 	}
 }
