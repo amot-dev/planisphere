@@ -89,13 +89,13 @@ func parseOptionalTime(rawTimestamp string) (time.Time, bool) {
 	return parsedTime, parseError == nil
 }
 
-func parseTimePlayed(rawJSON string) (int64, bool) {
+func parseTimePlayedBytes(rawJSON []byte) (int64, bool) {
 	var payload struct {
 		Exploration struct {
 			TimePlayed *float64 `json:"Time_Played"`
 		} `json:"Exploration"`
 	}
-	if json.Unmarshal([]byte(rawJSON), &payload) != nil ||
+	if json.Unmarshal(rawJSON, &payload) != nil ||
 		payload.Exploration.TimePlayed == nil ||
 		*payload.Exploration.TimePlayed < 0 {
 		return 0, false
@@ -150,7 +150,7 @@ func queryPlaySessionsByProfile(
 		return nil, markerError
 	}
 	fileMetaByName, minGameplayByFile, truncatedCandidates, boundsError := loadFileBoundsAndTruncated(
-		queryer, queryStart, boundsEnd, scope, ingestedMetaByName,
+		queryer, queryStart, boundsEnd, scope, scopeClause, ingestedMetaByName, markers,
 	)
 	if boundsError != nil {
 		return nil, boundsError

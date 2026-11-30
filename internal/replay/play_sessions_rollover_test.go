@@ -1,6 +1,8 @@
 package replay_test
 
 import (
+	"database/sql"
+	"strings"
 	"testing"
 	"time"
 
@@ -195,5 +197,76 @@ func TestPlaySessionsClosedSessionFollowedByTruncatedHeadFile(testingContext *te
 			testingContext.Fatalf("session[%d] duration = %v (%s..%s), want %v",
 				index, got, sessions[index].Start.Format(time.RFC3339), sessions[index].End.Format(time.RFC3339), want)
 		}
+	}
+}
+
+type prepareSpyQueryer struct {
+	*sql.DB
+	perFilePrepareCount int
+}
+
+func (spy *prepareSpyQueryer) Prepare(query string) (*sql.Stmt, error) {
+	if strings.Contains(query, "source_file = ?") {
+		spy.perFilePrepareCount++
+	}
+	return spy.DB.Prepare(query)
+}
+
+func TestPlaySessionsScopedSharedFileAndOutOfScopeLoadGame(testingContext *testing.T) {
+	databaseConnection := dbtest.OpenMemory(testingContext)
+	journaltest.IngestFiles(testingContext, databaseConnection, map[string][]string{
+		// Out-of-scope Profile B file whose LoadGame precedes the bounded query start (08:15Z).
+		"Journal.2026-06-08T080000.01.log": {
+			`{"timestamp":"2026-06-08T08:00:00Z","event":"Fileheader","part":1,"gameversion":"4.0.0.1800","build":"r301234/r0 ","Odyssey":true}`,
+			`{"timestamp":"2026-06-08T08:00:00Z","event":"LoadGame","Commander":"CmdrBeta","FID":"F951","Ship":"Asp","Odyssey":true}`,
+			`{"timestamp":"2026-06-08T08:25:00Z","event":"FSDJump","StarSystem":"Sol","SystemAddress":1001,"StarPos":[0,0,0],"JumpDist":5.0}`,
+			`{"timestamp":"2026-06-08T08:40:00Z","event":"Shutdown"}`,
+		},
+		// In-scope Profile A closed file overlapping the bounded window.
+		"Journal.2026-06-08T082000.01.log": {
+			`{"timestamp":"2026-06-08T08:20:00Z","event":"Fileheader","part":1,"gameversion":"4.0.0.1800","build":"r301234/r0 ","Odyssey":true}`,
+			`{"timestamp":"2026-06-08T08:20:00Z","event":"LoadGame","Commander":"CmdrAlpha","FID":"F950","Ship":"Mandalay","Odyssey":true}`,
+			`{"timestamp":"2026-06-08T08:30:00Z","event":"Shutdown"}`,
+		},
+		// Shared file: Profile A unclosed at 10:15Z, then Profile B LoadGame at 10:30Z advancing last_timestamp to 11:00Z.
+		"Journal.2026-06-08T100000.01.log": {
+			`{"timestamp":"2026-06-08T10:00:00Z","event":"Fileheader","part":1,"gameversion":"4.0.0.1800","build":"r301234/r0 ","Odyssey":true}`,
+			`{"timestamp":"2026-06-08T10:00:00Z","event":"LoadGame","Commander":"CmdrAlpha","FID":"F950","Ship":"Mandalay","Odyssey":true}`,
+			`{"timestamp":"2026-06-08T10:15:00Z","event":"FSDJump","StarSystem":"Achenar","SystemAddress":2002,"StarPos":[10,0,0],"JumpDist":8.0}`,
+			`{"timestamp":"2026-06-08T10:30:00Z","event":"LoadGame","Commander":"CmdrBeta","FID":"F951","Ship":"Asp","Odyssey":true}`,
+			`{"timestamp":"2026-06-08T11:00:00Z","event":"FuelScoop","Scooped":2.0,"Total":10.0}`,
+		},
+	})
+
+	var alphaProfileID int64
+	if err := databaseConnection.QueryRow(`SELECT id FROM commander_profiles WHERE display_name = 'CmdrAlpha'`).Scan(&alphaProfileID); err != nil {
+		testingContext.Fatalf("lookup CmdrAlpha: %v", err)
+	}
+
+	spy := &prepareSpyQueryer{DB: databaseConnection}
+	boundedAlpha, boundedErr := replay.QueryPlaySessionsScoped(
+		spy, "2026-06-08T08:15:00Z", "2026-06-08T08:50:00Z", replay.NewProfileScope([]int64{alphaProfileID}),
+	)
+	if boundedErr != nil || len(boundedAlpha) != 1 || boundedAlpha[0].End.Sub(boundedAlpha[0].Start) != 10*time.Minute {
+		testingContext.Fatalf("boundedAlpha = %+v (err=%v), want single 10m session", boundedAlpha, boundedErr)
+	}
+	if spy.perFilePrepareCount != 0 {
+		testingContext.Fatalf("perFilePrepareCount = %d, want 0 (out-of-scope LoadGame file must not trigger per-file scan)", spy.perFilePrepareCount)
+	}
+
+	unscopedAll, allErr := replay.QueryPlaySessionsScoped(databaseConnection, "2026-06-08T09:50:00Z", "", replay.ProfileScope{})
+	if allErr != nil || len(unscopedAll) != 2 {
+		testingContext.Fatalf("unscopedAll = %+v (err=%v), want 2 sessions", unscopedAll, allErr)
+	}
+	scopedAlpha, scopedErr := replay.QueryPlaySessionsScoped(
+		databaseConnection, "2026-06-08T09:50:00Z", "", replay.NewProfileScope([]int64{alphaProfileID}),
+	)
+	if scopedErr != nil || len(scopedAlpha) != 1 {
+		testingContext.Fatalf("scopedAlpha = %+v (err=%v), want 1 session", scopedAlpha, scopedErr)
+	}
+	wantDuration := unscopedAll[0].End.Sub(unscopedAll[0].Start)
+	gotDuration := scopedAlpha[0].End.Sub(scopedAlpha[0].Start)
+	if wantDuration != 15*time.Minute || gotDuration != wantDuration {
+		testingContext.Fatalf("scoped shared-file duration = %v (unscoped=%v), want 15m without Profile B bleed", gotDuration, wantDuration)
 	}
 }

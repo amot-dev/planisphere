@@ -307,3 +307,68 @@ func TestPlaySessionsProfileIsolationAndCareerDuration(testingContext *testing.T
 	}
 }
 
+func TestPlaySessionsSameSecondTieBreakLongHorizonAndMixedArchive(testingContext *testing.T) {
+	databaseConnection := dbtest.OpenMemory(testingContext)
+
+	journaltest.IngestFiles(testingContext, databaseConnection, map[string][]string{
+		// Music:MainMenu and relog LoadGame share 10:20:00Z; row id order must close sub-session 1 (20m)
+		// before opening sub-session 2 (10:20 -> 10:50 = 30m) despite 'LoadGame' sorting before 'Music' in index order.
+		"Journal.2026-06-10T100000.01.log": {
+			`{"timestamp":"2026-06-10T10:00:00Z","event":"Fileheader","part":1,"gameversion":"4.0.0.1800","build":"r301234/r0 ","Odyssey":true}`,
+			`{"timestamp":"2026-06-10T10:00:00Z","event":"LoadGame","Commander":"CmdrParity","FID":"F950","Ship":"Mandalay","Odyssey":true}`,
+			`{"timestamp":"2026-06-10T10:00:00Z","event":"Statistics","Exploration":{"Time_Played":10000}}`,
+			`{"timestamp":"2026-06-10T10:20:00Z","event":"Music","MusicTrack":"MainMenu"}`,
+			`{"timestamp":"2026-06-10T10:20:00Z","event":"LoadGame","Commander":"CmdrParity","FID":"F950","Ship":"Mandalay","Odyssey":true}`,
+			`{"timestamp":"2026-06-10T10:50:00Z","event":"Shutdown"}`,
+		},
+		// Crashed session at 12:00 whose next Statistics anchor arrives 46 days later (past the 30-day lookahead horizon).
+		"Journal.2026-06-10T120000.01.log": {
+			`{"timestamp":"2026-06-10T12:00:00Z","event":"Fileheader","part":1,"gameversion":"4.0.0.1800","build":"r301234/r0 ","Odyssey":true}`,
+			`{"timestamp":"2026-06-10T12:00:00Z","event":"LoadGame","Commander":"CmdrParity","FID":"F950","Ship":"Mandalay","Odyssey":true}`,
+			`{"timestamp":"2026-06-10T12:00:02Z","event":"Statistics","Exploration":{"Time_Played":13000}}`,
+			`{"timestamp":"2026-06-10T12:15:00Z","event":"FSDJump","StarSystem":"Sol","SystemAddress":1001,"StarPos":[0,0,0],"JumpDist":5.0}`,
+		},
+		"Journal.2026-07-26T100000.01.log": {
+			`{"timestamp":"2026-07-26T10:00:00Z","event":"Fileheader","part":1,"gameversion":"4.0.0.1800","build":"r301234/r0 ","Odyssey":true}`,
+			`{"timestamp":"2026-07-26T10:00:00Z","event":"LoadGame","Commander":"CmdrParity","FID":"F950","Ship":"Mandalay","Odyssey":true}`,
+			`{"timestamp":"2026-07-26T10:00:02Z","event":"Statistics","Exploration":{"Time_Played":15700}}`,
+			`{"timestamp":"2026-07-26T10:25:00Z","event":"Shutdown"}`,
+		},
+	})
+	// Append synthetic untracked session (source_file = 'journaltest.log', absent from ingested_journals) in the same archive.
+	journaltest.InsertParsedLines(
+		testingContext,
+		databaseConnection,
+		`{"timestamp":"2026-08-01T15:00:00Z","event":"LoadGame","Commander":"CmdrParity","FID":"F950","Ship":"Mandalay"}`,
+		`{"timestamp":"2026-08-01T15:40:00Z","event":"FSDJump","StarSystem":"Colonia","SystemAddress":2002,"StarPos":[10,0,0],"JumpDist":20.0}`,
+	)
+
+	unboundedSessions, unboundedError := replay.QueryPlaySessionsScoped(databaseConnection, "", "", replay.ProfileScope{})
+	if unboundedError != nil || len(unboundedSessions) != 5 {
+		testingContext.Fatalf("unbounded sessions = %+v (err=%v), want 5", unboundedSessions, unboundedError)
+	}
+	expectedDurations := []time.Duration{20 * time.Minute, 30 * time.Minute, 45 * time.Minute, 25 * time.Minute, 40 * time.Minute}
+	for index, expectedDuration := range expectedDurations {
+		if actualDuration := unboundedSessions[index].End.Sub(unboundedSessions[index].Start); actualDuration != expectedDuration {
+			testingContext.Fatalf("session[%d] duration = %v, want %v", index, actualDuration, expectedDuration)
+		}
+	}
+
+	windows := [][2]string{
+		{"2026-06-10T10:10:00Z", "2026-06-10T10:35:00Z"},
+		{"2026-06-10T12:05:00Z", "2026-06-10T13:00:00Z"},
+		{"2026-07-26T10:05:00Z", "2026-08-01T15:25:00Z"},
+	}
+	for _, window := range windows {
+		boundedSessions, boundedError := replay.QueryPlaySessionsScoped(databaseConnection, window[0], window[1], replay.ProfileScope{})
+		if boundedError != nil {
+			testingContext.Fatalf("bounded QueryPlaySessionsScoped(%v): %v", window, boundedError)
+		}
+		boundedDuration, boundedFound := replay.SumPlayDuration(boundedSessions, window[0], window[1])
+		unboundedDuration, unboundedFound := replay.SumPlayDuration(unboundedSessions, window[0], window[1])
+		if boundedFound != unboundedFound || boundedDuration != unboundedDuration {
+			testingContext.Fatalf("window %v bounded=(%v,%v) != unbounded=(%v,%v)",
+				window, boundedDuration, boundedFound, unboundedDuration, unboundedFound)
+		}
+	}
+}

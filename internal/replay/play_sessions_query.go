@@ -1,22 +1,26 @@
 package replay
 
 import (
+	"bytes"
 	"cmp"
+	"database/sql"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
+	"time"
 
 	"planisphere/internal/core/db"
 	"planisphere/internal/sources/journal"
 )
 
 var (
-	playSessionMarkerEvents   = journal.NewEventSet(journal.EventLoadGame, journal.EventStatistics, journal.EventShutdown, journal.EventMusic)
-	playSessionPayloadEvents  = journal.NewEventSet(journal.EventStatistics, journal.EventMusic)
-	nonGameplayBoundaryEvents = journal.NewEventSet(
-		journal.EventCommander, journal.EventClearSavedGame, journal.EventNewCommander, journal.EventShutdown, journal.EventMusic,
-	)
+	playSessionMarkerEvents  = journal.NewEventSet(journal.EventLoadGame, journal.EventStatistics, journal.EventShutdown, journal.EventMusic)
+	playSessionPayloadEvents = journal.NewEventSet(journal.EventStatistics, journal.EventMusic)
+	mainMenuMarkerBytes      = []byte("MainMenu")
 )
+
+const postWindowLookaheadHorizon = 30 * 24 * time.Hour
 
 type targetProfileContext struct {
 	targetIDs          []int64
@@ -84,17 +88,18 @@ func loadCareerAnchors(queryer db.Queryer, scope ProfileScope) (map[playProfileK
 
 	anchors := make(map[playProfileKey]careerStatAnchor)
 	earliestAnchor := ""
+	var rawJSONBuffer sql.RawBytes
 	for rows.Next() {
-		var timestamp, commander, rawJSON string
+		var timestamp, commander string
 		var profileID int64
-		if scanError := rows.Scan(&timestamp, &profileID, &commander, &rawJSON); scanError != nil {
+		if scanError := rows.Scan(&timestamp, &profileID, &commander, &rawJSONBuffer); scanError != nil {
 			return nil, "", nil, fmt.Errorf("scan Statistics Time_Played: %w", scanError)
 		}
 		profileKey := makePlayProfileKey(profileID, commander)
 		if anchors[profileKey].timestamp != "" {
 			continue
 		}
-		seconds, valid := parseTimePlayed(rawJSON)
+		seconds, valid := parseTimePlayedBytes(rawJSONBuffer)
 		if !valid {
 			continue
 		}
@@ -207,281 +212,164 @@ func loadIngestedJournalMeta(queryer db.Queryer) (map[string]journalFileMeta, er
 	return metaByName, nil
 }
 
-func decodeSessionMarkerRow(scanner rowScanner) (sessionMarkerRow, bool, error) {
-	var marker sessionMarkerRow
-	var rawEventName, rawJSON string
-	if scanError := scanner.Scan(&marker.timestamp, &rawEventName, &marker.profileID, &marker.commander, &marker.sourceFile, &rawJSON); scanError != nil {
-		return sessionMarkerRow{}, false, fmt.Errorf("scan play session marker: %w", scanError)
+type indexedSessionMarker struct {
+	rowID  int64
+	marker sessionMarkerRow
+}
+
+func appendTimestampBounds(columnExpr, lowerTimestamp string, lowerInclusive bool, upperTimestamp string, queryArguments []any) (string, []any) {
+	var clause string
+	if lowerTimestamp != "" {
+		operator := " > ?"
+		if lowerInclusive {
+			operator = " >= ?"
+		}
+		clause += " AND " + columnExpr + operator
+		queryArguments = append(queryArguments, lowerTimestamp)
+	}
+	if upperTimestamp != "" {
+		clause += " AND " + columnExpr + " <= ?"
+		queryArguments = append(queryArguments, upperTimestamp)
+	}
+	return clause, queryArguments
+}
+
+func decodeSessionMarkerRow(scanner rowScanner, rawJSONBuffer *sql.RawBytes) (indexedSessionMarker, bool, error) {
+	var entry indexedSessionMarker
+	var rawEventName string
+	if scanError := scanner.Scan(
+		&entry.rowID, &entry.marker.timestamp, &rawEventName,
+		&entry.marker.profileID, &entry.marker.commander, &entry.marker.sourceFile, rawJSONBuffer,
+	); scanError != nil {
+		return indexedSessionMarker{}, false, fmt.Errorf("scan play session marker: %w", scanError)
 	}
 	eventType, knownEvent := journal.ParseEventType(rawEventName)
-	parsedTime, validTimestamp := parseOptionalTime(marker.timestamp)
+	parsedTime, validTimestamp := parseOptionalTime(entry.marker.timestamp)
 	if !knownEvent || !validTimestamp {
-		return sessionMarkerRow{}, false, nil
+		return indexedSessionMarker{}, false, nil
 	}
-	marker.eventType = eventType
-	marker.parsedTime = parsedTime
+	entry.marker.eventType = eventType
+	entry.marker.parsedTime = parsedTime
 	switch eventType {
 	case journal.EventStatistics:
-		marker.timePlayed, marker.hasTimePlayed = parseTimePlayed(rawJSON)
+		entry.marker.timePlayed, entry.marker.hasTimePlayed = parseTimePlayedBytes(*rawJSONBuffer)
 	case journal.EventMusic:
 		var musicPayload struct {
 			MusicTrack string `json:"MusicTrack"`
 		}
-		if json.Unmarshal([]byte(rawJSON), &musicPayload) != nil || !strings.EqualFold(strings.TrimSpace(musicPayload.MusicTrack), "MainMenu") {
-			return sessionMarkerRow{}, false, nil
+		if !bytes.Contains(*rawJSONBuffer, mainMenuMarkerBytes) ||
+			json.Unmarshal(*rawJSONBuffer, &musicPayload) != nil ||
+			!strings.EqualFold(strings.TrimSpace(musicPayload.MusicTrack), "MainMenu") {
+			return indexedSessionMarker{}, false, nil
 		}
 	}
-	return marker, true, nil
+	return entry, true, nil
+}
+
+func querySortedSessionMarkers(
+	queryer db.Queryer, lowerTimestamp string, lowerInclusive bool, upperTimestamp, scopeClause string,
+) ([]sessionMarkerRow, error) {
+	// Seek idx_journal_events_event_ts without SQL ORDER BY and sort the marker slice in Go to avoid a temp B-tree.
+	boundsClause, queryArguments := appendTimestampBounds("timestamp", lowerTimestamp, lowerInclusive, upperTimestamp, nil)
+	query := `SELECT id, timestamp, event, COALESCE(profile_id, 0), COALESCE(commander, ''), COALESCE(source_file, ''),
+		CASE WHEN event IN (` + journal.FormatSQLInClause(playSessionPayloadEvents) + `) THEN raw_json ELSE '' END
+		FROM journal_events WHERE event IN (` + journal.FormatSQLInClause(playSessionMarkerEvents) + `)` + boundsClause + scopeClause
+	rows, queryError := queryer.Query(query, queryArguments...)
+	if queryError != nil {
+		return nil, fmt.Errorf("query play session markers: %w", queryError)
+	}
+	defer rows.Close()
+
+	var indexedMarkers []indexedSessionMarker
+	var rawJSONBuffer sql.RawBytes
+	for rows.Next() {
+		entry, keepMarker, decodeError := decodeSessionMarkerRow(rows, &rawJSONBuffer)
+		if decodeError != nil {
+			return nil, decodeError
+		}
+		if keepMarker {
+			indexedMarkers = append(indexedMarkers, entry)
+		}
+	}
+	if iterationError := rows.Err(); iterationError != nil {
+		return nil, iterationError
+	}
+	slices.SortFunc(indexedMarkers, func(left, right indexedSessionMarker) int {
+		return cmp.Or(cmp.Compare(left.marker.timestamp, right.marker.timestamp), cmp.Compare(left.rowID, right.rowID))
+	})
+	sortedMarkers := make([]sessionMarkerRow, len(indexedMarkers))
+	for index, entry := range indexedMarkers {
+		sortedMarkers[index] = entry.marker
+	}
+	return sortedMarkers, nil
 }
 
 func loadSessionMarkers(
-	queryer db.Queryer,
-	startTimestamp, endTimestamp string,
-	scope ProfileScope,
-	scopeClause string,
-	fileMetaByName map[string]journalFileMeta,
+	queryer db.Queryer, startTimestamp, endTimestamp string, scope ProfileScope, scopeClause string, fileMetaByName map[string]journalFileMeta,
 ) ([]sessionMarkerRow, string, string, error) {
 	queryStart, seedError := resolveSessionSeedStart(queryer, startTimestamp, scope)
 	if seedError != nil {
 		return nil, "", "", seedError
 	}
-	// Unary +event keeps SQLite walking idx_journal_events_ts in timestamp order without a temp B-Tree sort.
-	query := `SELECT timestamp, event, COALESCE(profile_id, 0), COALESCE(commander, ''), COALESCE(source_file, ''),
-		CASE WHEN event IN (` + journal.FormatSQLInClause(playSessionPayloadEvents) + `) THEN raw_json ELSE '' END
-		FROM journal_events WHERE +event IN (` + journal.FormatSQLInClause(playSessionMarkerEvents) + `)`
-	var args []any
-	if queryStart != "" {
-		query += ` AND timestamp >= ?`
-		args = append(args, queryStart)
+	inWindowMarkers, windowError := querySortedSessionMarkers(queryer, queryStart, true, endTimestamp, scopeClause)
+	if windowError != nil || endTimestamp == "" {
+		return inWindowMarkers, queryStart, "", windowError
 	}
-	rows, queryError := queryer.Query(query+scopeClause+` ORDER BY timestamp ASC, id ASC`, args...)
-	if queryError != nil {
-		return nil, "", "", fmt.Errorf("query play session markers: %w", queryError)
-	}
-	defer rows.Close()
 
 	stateByProfile := make(map[playProfileKey]*markerLookaheadState)
-	var loaded []sessionMarkerRow
-	maxLookahead := ""
-	crossedEndTimestamp := false
-	pendingLookaheadCount := 0
-	for rows.Next() {
-		marker, keepMarker, scanError := decodeSessionMarkerRow(rows)
-		if scanError != nil {
-			return nil, "", "", scanError
-		}
-		if !keepMarker {
-			continue
-		}
-
+	for _, marker := range inWindowMarkers {
 		profileKey := makePlayProfileKey(marker.profileID, marker.commander)
-		if endTimestamp == "" || marker.timestamp <= endTimestamp {
-			state := stateByProfile[profileKey]
-			if state == nil {
-				state = &markerLookaheadState{fileMetaByName: fileMetaByName}
-				stateByProfile[profileKey] = state
-			}
-			state.recordInWindowMarker(marker)
-			loaded = append(loaded, marker)
-			continue
+		profileState := stateByProfile[profileKey]
+		if profileState == nil {
+			profileState = &markerLookaheadState{fileMetaByName: fileMetaByName}
+			stateByProfile[profileKey] = profileState
 		}
-		if !crossedEndTimestamp {
-			crossedEndTimestamp = true
-			for _, profileState := range stateByProfile {
-				if profileState.hasOpenSession || profileState.hasUnclosedBeforeCurrent {
-					pendingLookaheadCount++
-				} else {
-					profileState.lookaheadStage = lookaheadComplete
-				}
+		profileState.recordInWindowMarker(marker)
+	}
+	pendingLookaheadCount := 0
+	for _, profileState := range stateByProfile {
+		if profileState.hasOpenSession || profileState.hasUnclosedBeforeCurrent {
+			pendingLookaheadCount++
+		} else {
+			profileState.lookaheadStage = lookaheadComplete
+		}
+	}
+	if pendingLookaheadCount == 0 {
+		return inWindowMarkers, queryStart, endTimestamp, nil
+	}
+
+	loadedMarkers, maxLookahead, lookaheadLower := inWindowMarkers, "", endTimestamp
+	horizons := []string{""}
+	if parsedEnd, validEnd := parseOptionalTime(endTimestamp); validEnd && parsedEnd.Year() < 9900 {
+		horizons = []string{parsedEnd.Add(postWindowLookaheadHorizon).UTC().Format("2006-01-02T15:04:05Z"), ""}
+	}
+	for _, horizonUpper := range horizons {
+		if pendingLookaheadCount == 0 {
+			break
+		}
+		postWindowMarkers, postError := querySortedSessionMarkers(queryer, lookaheadLower, false, horizonUpper, scopeClause)
+		if postError != nil {
+			return nil, "", "", postError
+		}
+		for _, marker := range postWindowMarkers {
+			profileState := stateByProfile[makePlayProfileKey(marker.profileID, marker.commander)]
+			if profileState == nil || profileState.lookaheadStage >= lookaheadComplete {
+				continue
 			}
+			if profileState.advanceLookahead(marker) {
+				pendingLookaheadCount--
+			}
+			maxLookahead = max(maxLookahead, marker.timestamp)
+			loadedMarkers = append(loadedMarkers, marker)
 			if pendingLookaheadCount == 0 {
 				break
 			}
 		}
-		state := stateByProfile[profileKey]
-		if state == nil || state.lookaheadStage >= lookaheadComplete {
-			continue
-		}
-		if state.advanceLookahead(marker) {
-			pendingLookaheadCount--
-		}
-		maxLookahead = max(maxLookahead, marker.timestamp)
-		loaded = append(loaded, marker)
-		if pendingLookaheadCount == 0 {
-			break
-		}
+		lookaheadLower = horizonUpper
 	}
 	boundsEnd := ""
-	if endTimestamp != "" && (!crossedEndTimestamp || pendingLookaheadCount == 0) {
-		hasOpenProfile := false
-		for _, profileState := range stateByProfile {
-			if !crossedEndTimestamp && (profileState.hasOpenSession || profileState.hasUnclosedBeforeCurrent) {
-				hasOpenProfile = true
-				break
-			}
-		}
-		if !hasOpenProfile {
-			boundsEnd = max(endTimestamp, maxLookahead)
-		}
+	if pendingLookaheadCount == 0 {
+		boundsEnd = max(endTimestamp, maxLookahead)
 	}
-	return loaded, queryStart, boundsEnd, rows.Err()
-}
-
-func loadFileBoundsAndTruncated(
-	queryer db.Queryer,
-	startTimestamp, endTimestamp string,
-	scope ProfileScope,
-	fileMetaByName map[string]journalFileMeta,
-) (map[string]journalFileMeta, map[playFileKey]string, []*draftPlaySession, error) {
-	profileMatcher, matcherError := LoadProfileMatcher(queryer, scope)
-	if matcherError != nil {
-		return nil, nil, nil, matcherError
-	}
-	query := `SELECT COALESCE(source_file, ''), COALESCE(profile_id, 0), COALESCE(commander, ''),
-		MIN(timestamp), MAX(timestamp),
-		COALESCE(MIN(CASE WHEN event NOT IN (` + journal.FormatSQLInClause(nonGameplayBoundaryEvents) + `) THEN timestamp END), ''),
-		COALESCE(MAX(CASE WHEN event = '` + journal.EventName(journal.EventClearSavedGame) + `' THEN timestamp END), '')
-		FROM journal_events WHERE 1=1`
-	var args []any
-	if startTimestamp != "" {
-		query += ` AND timestamp >= ?`
-		args = append(args, startTimestamp)
-	}
-	if endTimestamp != "" {
-		query += ` AND timestamp <= ?`
-		args = append(args, endTimestamp)
-	}
-	query += ` GROUP BY COALESCE(source_file, ''), COALESCE(profile_id, 0),
-		CASE WHEN COALESCE(profile_id, 0) > 0 THEN '' ELSE LOWER(COALESCE(commander, '')) END`
-
-	rows, queryError := queryer.Query(query, args...)
-	if queryError != nil {
-		return nil, nil, nil, fmt.Errorf("query per-file event bounds: %w", queryError)
-	}
-	defer rows.Close()
-
-	minGameplayByFile := make(map[playFileKey]string)
-	var candidates []*draftPlaySession
-	var untrackedFiles []string
-	for rows.Next() {
-		var sourceFile, commander, minTimestamp, maxTimestamp, minGameplayTimestamp, clearSavedTimestamp string
-		var profileID int64
-		if scanError := rows.Scan(&sourceFile, &profileID, &commander, &minTimestamp, &maxTimestamp, &minGameplayTimestamp, &clearSavedTimestamp); scanError != nil {
-			return nil, nil, nil, fmt.Errorf("scan per-file event bounds: %w", scanError)
-		}
-		maxTime, maxValid := parseOptionalTime(maxTimestamp)
-		if !maxValid {
-			continue
-		}
-		profileKey := makePlayProfileKey(profileID, commander)
-		meta, alreadyKnown := fileMetaByName[sourceFile]
-		if !alreadyKnown {
-			prefix, parsedPart, hasParts := db.ParseJournalFilenamePart(sourceFile)
-			meta.prefix, meta.part = prefix, max(parsedPart, 1)
-			if hasParts {
-				untrackedFiles = append(untrackedFiles, sourceFile)
-			}
-		}
-		if meta.firstTimestamp == "" || (minTimestamp != "" && minTimestamp < meta.firstTimestamp) {
-			meta.firstTimestamp = minTimestamp
-		}
-		meta.observedEnd = laterTime(meta.resolveObservedEnd(), maxTime)
-		if isDistinctJournalFile(sourceFile) {
-			meta.spans = append(meta.spans, fileProfileSpan{
-				profileKey: profileKey, minTimestamp: minTimestamp, maxTimestamp: maxTimestamp, clearSavedTimestamp: clearSavedTimestamp,
-			})
-		}
-		fileMetaByName[sourceFile] = meta
-		if !profileMatcher.Matches(profileID, commander) {
-			continue
-		}
-		if minGameplayTimestamp != "" {
-			minGameplayByFile[playFileKey{profileKey: profileKey, sourceFile: sourceFile}] = minGameplayTimestamp
-		}
-		// Only emit a truncated candidate when the file contains at least one non-boundary gameplay event.
-		if isDistinctJournalFile(sourceFile) && meta.part == 1 && minGameplayTimestamp != "" {
-			if gameplayStart, validStart := parseOptionalTime(minGameplayTimestamp); validStart {
-				candidates = append(candidates, &draftPlaySession{
-					profileKey: profileKey, profileID: profileID, commander: commander,
-					start: gameplayStart, startTimestamp: minGameplayTimestamp, end: gameplayStart,
-					originFile: sourceFile, sourceFile: sourceFile,
-				})
-			}
-		}
-	}
-	if len(untrackedFiles) > 0 {
-		linkUntrackedRolloverFiles(untrackedFiles, fileMetaByName)
-	}
-	return fileMetaByName, minGameplayByFile, candidates, rows.Err()
-}
-
-func populateIntervalObservedEnds(queryer db.Queryer, draftsByProfile map[playProfileKey][]*draftPlaySession, scopeClause string) error {
-	earliestNeedStart, latestNeedEnd, hasUnboundedNeed := "", "", false
-	upperByDraft := make(map[*draftPlaySession]string)
-	for _, drafts := range draftsByProfile {
-		for index, draft := range drafts {
-			if draft.closed || (!draft.sharedFile && isDistinctJournalFile(draft.originFile)) {
-				continue
-			}
-			upper := draft.intervalUpperBound(drafts, index)
-			upperByDraft[draft] = upper
-			if earliestNeedStart == "" || draft.startTimestamp < earliestNeedStart {
-				earliestNeedStart = draft.startTimestamp
-			}
-			if upper != "" {
-				if latestNeedEnd == "" || upper > latestNeedEnd {
-					latestNeedEnd = upper
-				}
-			} else {
-				hasUnboundedNeed = true
-			}
-		}
-	}
-	if len(upperByDraft) == 0 {
-		return nil
-	}
-	query := `SELECT timestamp, COALESCE(profile_id, 0), COALESCE(commander, '') FROM journal_events WHERE timestamp >= ?`
-	args := []any{earliestNeedStart}
-	if !hasUnboundedNeed && latestNeedEnd != "" {
-		query += ` AND timestamp < ?`
-		args = append(args, latestNeedEnd)
-	}
-	query += ` AND event NOT IN (` + journal.FormatSQLInClause(nonGameplayBoundaryEvents) + `)`
-	rows, queryError := queryer.Query(query+scopeClause+` ORDER BY timestamp ASC, id ASC`, args...)
-	if queryError != nil {
-		return fmt.Errorf("query unclosed session observed bounds: %w", queryError)
-	}
-	defer rows.Close()
-	cursorByProfile := make(map[playProfileKey]int, len(draftsByProfile))
-	maxTimestampByDraft := make(map[*draftPlaySession]string, len(upperByDraft))
-	for rows.Next() {
-		var eventTimestamp, commander string
-		var profileID int64
-		if scanError := rows.Scan(&eventTimestamp, &profileID, &commander); scanError != nil {
-			return fmt.Errorf("scan unclosed session observed bound: %w", scanError)
-		}
-		profileKey := makePlayProfileKey(profileID, commander)
-		drafts := draftsByProfile[profileKey]
-		if len(drafts) == 0 {
-			continue
-		}
-		cursor := cursorByProfile[profileKey]
-		for cursor+1 < len(drafts) && eventTimestamp >= drafts[cursor+1].startTimestamp {
-			cursor++
-		}
-		cursorByProfile[profileKey] = cursor
-		draft := drafts[cursor]
-		if upper, needed := upperByDraft[draft]; needed && eventTimestamp >= draft.startTimestamp && (upper == "" || eventTimestamp < upper) {
-			maxTimestampByDraft[draft] = eventTimestamp
-		}
-	}
-	if iterError := rows.Err(); iterError != nil {
-		return iterError
-	}
-	for draft, maxTimestamp := range maxTimestampByDraft {
-		if parsedMax, valid := parseOptionalTime(maxTimestamp); valid {
-			draft.end = laterTime(draft.end, parsedMax)
-		}
-	}
-	return nil
+	return loadedMarkers, queryStart, boundsEnd, nil
 }
