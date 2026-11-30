@@ -59,8 +59,9 @@ type CareerDiffItem struct {
 	IsNewBaseline bool     `json:"isNewBaseline"`
 }
 
-// ExportLegTelemetry holds precomputed region attribution, elapsed days, ships flown,
-// and derived rates for a visited non-origin waypoint leg.
+// ExportLegTelemetry holds precomputed region attribution, elapsed days,
+// serialized in-game play durations, ships flown, and derived rates for a
+// visited non-origin waypoint leg.
 type ExportLegTelemetry struct {
 	RowID                  int64          `json:"rowId"`
 	RegionName             string         `json:"regionName"`
@@ -124,7 +125,8 @@ type RegionBucket struct {
 }
 
 // TelemetrySnapshot pairs navigation and discovery metrics with their realized
-// payout, deduction breakdown, ships flown, and derived rates for JSON serialization.
+// payout, deduction breakdown, serialized in-game play durations, ships flown,
+// and derived rates for JSON serialization.
 type TelemetrySnapshot struct {
 	Metrics                replaystats.Metrics              `json:"metrics"`
 	Realization            replaystats.RealizationBreakdown `json:"realization"`

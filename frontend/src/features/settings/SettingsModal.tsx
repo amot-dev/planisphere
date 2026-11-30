@@ -25,8 +25,8 @@ export interface SettingsModalProps {
 
 /**
  * SettingsModal renders the Terminal Configuration dialog organizing journal
- * paths, archive telemetry, flight modes, commanders, EDDiscovery import,
- * online sync, and external links.
+ * paths, archive telemetry, flight modes, fleet carrier pricing, commanders,
+ * EDDiscovery import, online sync, display preferences, and external links.
  */
 export function SettingsModal({
   settings,

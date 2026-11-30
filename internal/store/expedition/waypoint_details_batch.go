@@ -150,7 +150,8 @@ func buildOriginBaselineDetails(
 // DetailsBatch computes the origin baseline (when Waypoint #1 is visited) and
 // ordered leg details (visited non-origin waypoints plus any eligible active
 // current leg) directly from planView without re-querying expedition or row
-// tables, batching ship timeline and jump timestamp lookups across all legs.
+// tables, batching ship timeline, jump timestamp, and play-session lookups
+// across all legs.
 func DetailsBatch(dbConn *sql.DB, planView PlanView, expeditionProjections *Projections) (*WaypointDetails, []WaypointDetails, error) {
 	if validationError := validateDetailsProjections(expeditionProjections); validationError != nil {
 		return nil, nil, validationError
