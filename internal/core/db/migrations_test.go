@@ -1,6 +1,7 @@
 package db_test
 
 import (
+	"database/sql"
 	"testing"
 
 	"planisphere/internal/core/db"
@@ -32,6 +33,7 @@ func TestMigrateIdempotency(t *testing.T) {
 		"commander_profiles_v13",
 		"single_expedition_commander_v14",
 		"session_events_v14",
+		"default_operations_mode_v15",
 	}
 
 	for _, key := range expectedKeys {
@@ -476,4 +478,145 @@ func TestMigrateSingleExpeditionCommanderV14(testingContext *testing.T) {
 			testingContext.Errorf("expedition %d commander_profile_id = %d, want %d", expID, gotProfileID, wantProfileID)
 		}
 	}
+}
+
+func TestMigrateDefaultOperationsModeV15(testingContext *testing.T) {
+	type modeRowSnapshot struct {
+		id        int64
+		name      string
+		color     string
+		isDefault int
+		sortOrder int
+	}
+
+	readModes := func(subContext *testing.T, conn *sql.DB) []modeRowSnapshot {
+		subContext.Helper()
+		rows, queryError := conn.Query(`SELECT id, name, color, is_default, sort_order FROM modes ORDER BY sort_order, id`)
+		if queryError != nil {
+			subContext.Fatalf("query modes: %v", queryError)
+		}
+		defer rows.Close()
+		var snapshots []modeRowSnapshot
+		for rows.Next() {
+			var snapshot modeRowSnapshot
+			if scanError := rows.Scan(&snapshot.id, &snapshot.name, &snapshot.color, &snapshot.isDefault, &snapshot.sortOrder); scanError != nil {
+				subContext.Fatalf("scan mode row: %v", scanError)
+			}
+			snapshots = append(snapshots, snapshot)
+		}
+		if rowsError := rows.Err(); rowsError != nil {
+			subContext.Fatalf("iterate mode rows: %v", rowsError)
+		}
+		return snapshots
+	}
+
+	testingContext.Run("fresh database seeds four default modes with refreshed palette", func(subContext *testing.T) {
+		freshConn := dbtest.OpenMemory(subContext)
+		seededModes := readModes(subContext, freshConn)
+		expectedOrder := []struct {
+			name  string
+			color string
+		}{
+			{"Exploration", "#00E5A3"},
+			{"Tourism", "#00B3FF"},
+			{"Travel", "#FF7100"},
+			{"Operations", "#C77DFF"},
+		}
+		if len(seededModes) != len(expectedOrder) {
+			subContext.Fatalf("expected %d seeded modes, got %+v", len(expectedOrder), seededModes)
+		}
+		for i, expected := range expectedOrder {
+			if seededModes[i].name != expected.name || seededModes[i].color != expected.color || seededModes[i].isDefault != 1 || seededModes[i].sortOrder != i {
+				subContext.Fatalf("mode[%d] = %+v, want name=%q color=%q isDefault=1 sortOrder=%d", i, seededModes[i], expected.name, expected.color, i)
+			}
+		}
+	})
+
+	testingContext.Run("existing database recolors untouched defaults and shifts custom modes", func(subContext *testing.T) {
+		legacyConn := dbtest.OpenMemory(subContext)
+		if _, resetError := legacyConn.Exec(`
+			DELETE FROM modes;
+			INSERT INTO modes (id, name, description, color, is_default, sort_order, created_at) VALUES
+				(1, 'Exploration', 'Legacy exp', '#00B3FF', 1, 0, '2026-01-01T00:00:00Z'),
+				(2, 'Tourism', 'Legacy tour', '#C77DFF', 1, 1, '2026-01-01T00:00:00Z'),
+				(3, 'Travel', 'Legacy travel', '#FF7100', 1, 2, '2026-01-01T00:00:00Z'),
+				(4, 'Mining', 'Tritium runs', '#AABBCC', 0, 3, '2026-01-02T00:00:00Z'),
+				(5, 'Buckyball', 'Speedrun', '#DDEEFF', 0, 4, '2026-01-03T00:00:00Z');
+			INSERT INTO expeditions (id, name, status, start_timestamp, active_mode_id, created_at, updated_at)
+				VALUES (50, 'Tritium Op', 'active', '2026-01-04T00:00:00Z', 4, '2026-01-04T00:00:00Z', '2026-01-04T00:00:00Z');
+			INSERT INTO expedition_rows (expedition_id, position, row_type, system_name, visited_at, leg_mode_id, created_at, updated_at)
+				VALUES (50, 1, 'waypoint', 'Sol', '2026-01-04T01:00:00Z', 4, '2026-01-04T00:00:00Z', '2026-01-04T00:00:00Z');
+			DELETE FROM settings WHERE key = 'default_operations_mode_v15';
+		`); resetError != nil {
+			subContext.Fatalf("seed legacy v14 state: %v", resetError)
+		}
+
+		if migrateError := db.Migrate(legacyConn); migrateError != nil {
+			subContext.Fatalf("db.Migrate v15: %v", migrateError)
+		}
+
+		migratedModes := readModes(subContext, legacyConn)
+		if len(migratedModes) != 6 {
+			subContext.Fatalf("expected 6 modes after v15 migration, got %+v", migratedModes)
+		}
+		if migratedModes[0].name != "Exploration" || migratedModes[0].color != "#00E5A3" || migratedModes[0].sortOrder != 0 {
+			subContext.Fatalf("unexpected Exploration mode after v15: %+v", migratedModes[0])
+		}
+		if migratedModes[1].name != "Tourism" || migratedModes[1].color != "#00B3FF" || migratedModes[1].sortOrder != 1 {
+			subContext.Fatalf("unexpected Tourism mode after v15: %+v", migratedModes[1])
+		}
+		if migratedModes[2].name != "Travel" || migratedModes[2].color != "#FF7100" || migratedModes[2].sortOrder != 2 {
+			subContext.Fatalf("unexpected Travel mode after v15: %+v", migratedModes[2])
+		}
+		if migratedModes[3].name != "Operations" || migratedModes[3].color != "#C77DFF" || migratedModes[3].isDefault != 1 || migratedModes[3].sortOrder != 3 {
+			subContext.Fatalf("unexpected Operations mode after v15: %+v", migratedModes[3])
+		}
+		if migratedModes[4].id != 4 || migratedModes[4].name != "Mining" || migratedModes[4].color != "#AABBCC" || migratedModes[4].sortOrder != 4 {
+			subContext.Fatalf("unexpected Mining custom mode after v15: %+v", migratedModes[4])
+		}
+		if migratedModes[5].id != 5 || migratedModes[5].name != "Buckyball" || migratedModes[5].color != "#DDEEFF" || migratedModes[5].sortOrder != 5 {
+			subContext.Fatalf("unexpected Buckyball custom mode after v15: %+v", migratedModes[5])
+		}
+
+		var activeModeID, legModeID int64
+		if scanError := legacyConn.QueryRow(`SELECT active_mode_id FROM expeditions WHERE id = 50`).Scan(&activeModeID); scanError != nil || activeModeID != 4 {
+			subContext.Fatalf("expected expedition active_mode_id to remain 4, got %d err=%v", activeModeID, scanError)
+		}
+		if scanError := legacyConn.QueryRow(`SELECT leg_mode_id FROM expedition_rows WHERE expedition_id = 50`).Scan(&legModeID); scanError != nil || legModeID != 4 {
+			subContext.Fatalf("expected leg_mode_id to remain 4, got %d err=%v", legModeID, scanError)
+		}
+	})
+
+	testingContext.Run("preserves customized colors and existing custom operations mode", func(subContext *testing.T) {
+		customConn := dbtest.OpenMemory(subContext)
+		if _, resetError := customConn.Exec(`
+			DELETE FROM modes;
+			INSERT INTO modes (id, name, description, color, is_default, sort_order, created_at) VALUES
+				(1, 'Exploration', 'Legacy exp', '#112233', 1, 0, '2026-01-01T00:00:00Z'),
+				(2, 'Tourism', 'Legacy tour', '#c77dff', 1, 1, '2026-01-01T00:00:00Z'),
+				(3, 'Travel', 'Legacy travel', '#FF7100', 1, 2, '2026-01-01T00:00:00Z'),
+				(7, 'operations', 'User custom ops', '#654321', 0, 3, '2026-01-02T00:00:00Z');
+			DELETE FROM settings WHERE key = 'default_operations_mode_v15';
+		`); resetError != nil {
+			subContext.Fatalf("seed customized v14 state: %v", resetError)
+		}
+
+		if migrateError := db.Migrate(customConn); migrateError != nil {
+			subContext.Fatalf("db.Migrate v15 custom: %v", migrateError)
+		}
+
+		migratedModes := readModes(subContext, customConn)
+		if len(migratedModes) != 4 {
+			subContext.Fatalf("expected 4 modes without duplicating custom operations, got %+v", migratedModes)
+		}
+		if migratedModes[0].color != "#112233" {
+			subContext.Fatalf("expected customized Exploration color #112233 preserved, got %+v", migratedModes[0])
+		}
+		if migratedModes[1].color != "#00B3FF" {
+			subContext.Fatalf("expected untouched lowercase #c77dff Tourism recolored to #00B3FF, got %+v", migratedModes[1])
+		}
+		if migratedModes[3].id != 7 || migratedModes[3].name != "operations" || migratedModes[3].color != "#654321" || migratedModes[3].isDefault != 0 || migratedModes[3].sortOrder != 3 {
+			subContext.Fatalf("expected existing custom operations mode untouched, got %+v", migratedModes[3])
+		}
+	})
 }

@@ -20,6 +20,7 @@ type DefaultModes struct {
 	Exploration int64
 	Tourism     int64
 	Travel      int64
+	Operations  int64
 	Fallback    int64
 }
 
@@ -39,7 +40,7 @@ func NewProjections(conn *sql.DB) (*projection.Bus, *expedition.Projections) {
 	}
 }
 
-// LookupDefaultModes resolves the seeded Exploration, Tourism, Travel, and default fallback mode IDs.
+// LookupDefaultModes resolves the seeded Exploration, Tourism, Travel, Operations, and default fallback mode IDs.
 func LookupDefaultModes(testingContext *testing.T, conn *sql.DB) DefaultModes {
 	testingContext.Helper()
 	modeList, listError := modes.List(conn)
@@ -57,9 +58,11 @@ func LookupDefaultModes(testingContext *testing.T, conn *sql.DB) DefaultModes {
 			resolvedModes.Tourism = modeItem.ID
 		case "Travel":
 			resolvedModes.Travel = modeItem.ID
+		case "Operations":
+			resolvedModes.Operations = modeItem.ID
 		}
 	}
-	if resolvedModes.Exploration == 0 || resolvedModes.Tourism == 0 || resolvedModes.Travel == 0 || resolvedModes.Fallback == 0 {
+	if resolvedModes.Exploration == 0 || resolvedModes.Tourism == 0 || resolvedModes.Travel == 0 || resolvedModes.Operations == 0 || resolvedModes.Fallback == 0 {
 		testingContext.Fatalf("missing default modes: %+v", resolvedModes)
 	}
 	return resolvedModes

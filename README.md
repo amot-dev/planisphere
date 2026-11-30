@@ -45,7 +45,7 @@ When an expedition spans months, you don't always fly the same way. Flight Modes
 - **Per-Expedition Leg Modes:** Each expedition tracks its own active flight mode and stamps every visited leg independently, so overlapping expeditions never bleed into each other. Flip modes when you race back to the Bubble so neutron highway sprints don't skew your expedition's average jump range or mileage.
 - **Partial Filtering:** Toggle any mode in the Telemetry Filter between full inclusion, scan-only inclusion, or complete exclusion. Scan-only mode lets discoveries count toward your wallet while keeping travel stats isolated.
 - **Per-Leg and Cascade Editing:** Reclassify any individual leg from its telemetry drawer, or cascade a mode across all subsequent visited legs to clean up multi-phase trips in a few clicks.
-- **Custom Flight Modes:** Define your own modes in Config with custom names, descriptions, and colour tags.
+- **Custom Flight Modes:** Define your own modes in Config with custom names, descriptions, and colour tags, delete any mode you don't need (as long as one remains), or restore the built-in defaults (Exploration, Tourism, Travel, and Operations) anytime.
 
 ### Exploration Valuation and Realized Earnings
 

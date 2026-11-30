@@ -48,6 +48,7 @@ export {
   ReopenExpedition,
   RescanJournals,
   ResetCommanderOverrides,
+  RestoreDefaultModes,
   SaveCarrierManualDraftInputs,
   SearchWaypoints,
   SetActiveExpedition,

@@ -194,6 +194,10 @@ export function ResetCommanderOverrides(arg1) {
   return window['go']['app']['App']['ResetCommanderOverrides'](arg1);
 }
 
+export function RestoreDefaultModes() {
+  return window['go']['app']['App']['RestoreDefaultModes']();
+}
+
 export function SaveCarrierManualDraftInputs(arg1, arg2, arg3) {
   return window['go']['app']['App']['SaveCarrierManualDraftInputs'](arg1, arg2, arg3);
 }

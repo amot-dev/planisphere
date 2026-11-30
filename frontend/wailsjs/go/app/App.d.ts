@@ -103,6 +103,8 @@ export function RescanJournals():Promise<void>;
 
 export function ResetCommanderOverrides(arg1:string):Promise<app.Settings>;
 
+export function RestoreDefaultModes():Promise<void>;
+
 export function SaveCarrierManualDraftInputs(arg1:number,arg2:string,arg3:string):Promise<void>;
 
 export function SearchWaypoints(arg1:string):Promise<expedition.SearchResponse>;

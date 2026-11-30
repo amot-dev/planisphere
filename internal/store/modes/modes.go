@@ -1,4 +1,4 @@
-// Package modes manages tracking modes (Exploration / Tourism / Travel and
+// Package modes manages tracking modes (Exploration / Tourism / Travel / Operations and
 // user-defined custom flight modes) referenced by expedition legs.
 package modes
 
@@ -166,21 +166,25 @@ func UsageByExpedition(queryer db.Queryer, modeID int64) ([]ExpeditionUsage, err
 	return usageList, rows.Err()
 }
 
-// Delete removes a custom mode and reassigns any expedition legs and expedition
-// active_mode_id values referencing it back to the default fallback mode (Travel).
-// The three default modes cannot be deleted.
+// Delete removes a flight mode and reassigns any expedition legs and expedition
+// active_mode_id values referencing it to the next available fallback mode.
+// At least one flight mode must remain in the database.
 func Delete(transaction *sql.Tx, modeID int64) error {
-	var isDefault bool
-	if queryError := transaction.QueryRow(`SELECT is_default FROM modes WHERE id = ?`, modeID).Scan(&isDefault); queryError != nil {
+	var existingID int64
+	if queryError := transaction.QueryRow(`SELECT id FROM modes WHERE id = ?`, modeID).Scan(&existingID); queryError != nil {
 		if errors.Is(queryError, sql.ErrNoRows) {
 			return fmt.Errorf("mode %d not found", modeID)
 		}
 		return fmt.Errorf("query mode %d: %w", modeID, queryError)
 	}
-	if isDefault {
-		return errors.New("default modes cannot be deleted (you can recolour them)")
+	var totalModeCount int
+	if countError := transaction.QueryRow(`SELECT COUNT(*) FROM modes`).Scan(&totalModeCount); countError != nil {
+		return fmt.Errorf("count flight modes before deleting %d: %w", modeID, countError)
 	}
-	fallbackModeID := DefaultFallbackModeID(transaction)
+	if totalModeCount <= 1 {
+		return errors.New("at least one flight mode must remain")
+	}
+	fallbackModeID := fallbackModeIDExcluding(transaction, modeID)
 	now := reference.NowISO()
 	if _, updateRowsError := transaction.Exec(
 		`UPDATE expedition_rows SET leg_mode_id = ?, updated_at = ? WHERE leg_mode_id = ?`,
@@ -205,14 +209,103 @@ func DeleteTx(dbConn *sql.DB, modeID int64) error {
 	})
 }
 
+// RestoreDefaultsTx restores any missing built-in default modes and resets
+// existing built-in defaults back to their factory descriptions, colours, and
+// display order while leaving user-defined custom modes untouched.
+func RestoreDefaultsTx(dbConn *sql.DB) error {
+	return db.WithTx(dbConn, restoreDefaults)
+}
+
+func restoreDefaults(transaction *sql.Tx) error {
+	now := reference.NowISO()
+	defaultModeIDs := make(map[int64]bool, len(db.DefaultModes))
+
+	for defaultIndex, defaultMode := range db.DefaultModes {
+		var existingID int64
+		queryError := transaction.QueryRow(
+			`SELECT id FROM modes WHERE name = ? COLLATE NOCASE LIMIT 1`,
+			defaultMode.Name,
+		).Scan(&existingID)
+		if queryError != nil && !errors.Is(queryError, sql.ErrNoRows) {
+			return fmt.Errorf("lookup default mode %q: %w", defaultMode.Name, queryError)
+		}
+		if queryError == nil {
+			if _, updateError := transaction.Exec(
+				`UPDATE modes SET name = ?, description = ?, color = ?, is_default = 1, sort_order = ? WHERE id = ?`,
+				defaultMode.Name, defaultMode.Description, defaultMode.Color, defaultIndex, existingID,
+			); updateError != nil {
+				return fmt.Errorf("reset default mode %q: %w", defaultMode.Name, updateError)
+			}
+			defaultModeIDs[existingID] = true
+			continue
+		}
+		insertResult, insertError := transaction.Exec(
+			`INSERT INTO modes(name, description, color, is_default, sort_order, created_at) VALUES(?, ?, ?, 1, ?, ?)`,
+			defaultMode.Name, defaultMode.Description, defaultMode.Color, defaultIndex, now,
+		)
+		if insertError != nil {
+			return fmt.Errorf("restore default mode %q: %w", defaultMode.Name, insertError)
+		}
+		insertedID, idError := insertResult.LastInsertId()
+		if idError != nil {
+			return fmt.Errorf("read restored default mode id for %q: %w", defaultMode.Name, idError)
+		}
+		defaultModeIDs[insertedID] = true
+	}
+
+	rows, listError := transaction.Query(`SELECT id FROM modes ORDER BY sort_order, id`)
+	if listError != nil {
+		return fmt.Errorf("query modes for custom sort order compaction: %w", listError)
+	}
+	var customModeIDs []int64
+	for rows.Next() {
+		var modeID int64
+		if scanError := rows.Scan(&modeID); scanError != nil {
+			rows.Close()
+			return fmt.Errorf("scan mode id during restore: %w", scanError)
+		}
+		if !defaultModeIDs[modeID] {
+			customModeIDs = append(customModeIDs, modeID)
+		}
+	}
+	if rowsError := rows.Err(); rowsError != nil {
+		rows.Close()
+		return fmt.Errorf("iterate modes during restore: %w", rowsError)
+	}
+	if closeError := rows.Close(); closeError != nil {
+		return fmt.Errorf("close mode cursor during restore: %w", closeError)
+	}
+
+	for customOffset, customModeID := range customModeIDs {
+		nextSortOrder := len(db.DefaultModes) + customOffset
+		if _, reorderError := transaction.Exec(
+			`UPDATE modes SET sort_order = ? WHERE id = ?`,
+			nextSortOrder, customModeID,
+		); reorderError != nil {
+			return fmt.Errorf("update sort order for custom mode %d: %w", customModeID, reorderError)
+		}
+	}
+	return nil
+}
+
 // DefaultFallbackModeID returns the mode ID used whenever no explicit flight
 // mode is set (prefers the default "Travel" mode).
 func DefaultFallbackModeID(queryer db.Queryer) int64 {
+	return fallbackModeIDExcluding(queryer, UnassignedID)
+}
+
+func fallbackModeIDExcluding(queryer db.Queryer, excludeModeID int64) int64 {
 	var fallbackModeID int64
-	if queryError := queryer.QueryRow(`SELECT id FROM modes WHERE name = 'Travel' COLLATE NOCASE LIMIT 1`).Scan(&fallbackModeID); queryError == nil && fallbackModeID > 0 {
+	if queryError := queryer.QueryRow(
+		`SELECT id FROM modes WHERE id != ? AND name = 'Travel' COLLATE NOCASE LIMIT 1`,
+		excludeModeID,
+	).Scan(&fallbackModeID); queryError == nil && fallbackModeID > 0 {
 		return fallbackModeID
 	}
-	if queryError := queryer.QueryRow(`SELECT id FROM modes ORDER BY is_default DESC, sort_order ASC, id ASC LIMIT 1`).Scan(&fallbackModeID); queryError == nil && fallbackModeID > 0 {
+	if queryError := queryer.QueryRow(
+		`SELECT id FROM modes WHERE id != ? ORDER BY is_default DESC, sort_order ASC, id ASC LIMIT 1`,
+		excludeModeID,
+	).Scan(&fallbackModeID); queryError == nil && fallbackModeID > 0 {
 		return fallbackModeID
 	}
 	return UnassignedID

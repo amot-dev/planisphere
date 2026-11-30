@@ -71,8 +71,8 @@ func (app *App) UpdateMode(id int64, name, description, color string) error {
 	return nil
 }
 
-// DeleteMode deletes a custom mode and reassigns any legs and expeditions
-// referencing it back to Travel.
+// DeleteMode deletes a flight mode and reassigns any legs and expeditions
+// referencing it to the next available fallback mode.
 func (app *App) DeleteMode(id int64) error {
 	if deleteError := app.withReadyReadLock(func() error {
 		return modes.DeleteTx(app.db, id)
@@ -80,5 +80,18 @@ func (app *App) DeleteMode(id int64) error {
 		return deleteError
 	}
 	app.publishApp(0, events.AppModesChanged, events.AppExpeditionModesChanged)
+	return nil
+}
+
+// RestoreDefaultModes restores missing built-in flight modes and resets
+// existing built-in modes back to their factory descriptions, colours, and
+// order while leaving user-defined custom modes untouched.
+func (app *App) RestoreDefaultModes() error {
+	if restoreError := app.withReadyReadLock(func() error {
+		return modes.RestoreDefaultsTx(app.db)
+	}); restoreError != nil {
+		return restoreError
+	}
+	app.publishApp(0, events.AppModesChanged)
 	return nil
 }

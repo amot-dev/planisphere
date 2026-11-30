@@ -114,8 +114,8 @@ func TestModesCRUDUsageAndFallback(testingContext *testing.T) {
 	dbConn := dbtest.OpenMemory(testingContext)
 
 	seededModes, listError := modes.List(dbConn)
-	if listError != nil || len(seededModes) != 3 {
-		testingContext.Fatalf("expected 3 seeded default modes, got %+v err=%v", seededModes, listError)
+	if listError != nil || len(seededModes) != 4 {
+		testingContext.Fatalf("expected 4 seeded default modes, got %+v err=%v", seededModes, listError)
 	}
 	fallbackID := modes.DefaultFallbackModeID(dbConn)
 	if fallbackID <= 0 {
@@ -179,10 +179,7 @@ func TestModesCRUDUsageAndFallback(testingContext *testing.T) {
 		testingContext.Fatalf("unexpected completed expedition usage: %+v", usageList[1])
 	}
 
-	// Default modes reject deletion, while deleting customMode reassigns rows and expeditions to fallbackID.
-	if defaultDelErr := modes.DeleteTx(dbConn, fallbackID); defaultDelErr == nil || !strings.Contains(defaultDelErr.Error(), "default modes cannot be deleted") {
-		testingContext.Fatalf("expected default mode deletion rejection, got %v", defaultDelErr)
-	}
+	// Deleting customMode reassigns rows and expeditions to fallbackID (Travel).
 	if deleteErr := modes.DeleteTx(dbConn, customMode.ID); deleteErr != nil {
 		testingContext.Fatalf("DeleteTx customMode: %v", deleteErr)
 	}
@@ -191,8 +188,61 @@ func TestModesCRUDUsageAndFallback(testingContext *testing.T) {
 		testingContext.Fatalf("expected all 3 rows reassigned to fallback %d, got %d err=%v", fallbackID, reassignedCount, err)
 	}
 
+	// Deleting Travel itself succeeds and dynamically reassigns rows and active modes to Exploration.
+	explorationID := seededModes[0].ID
+	if deleteTravelErr := modes.DeleteTx(dbConn, fallbackID); deleteTravelErr != nil {
+		testingContext.Fatalf("DeleteTx Travel: %v", deleteTravelErr)
+	}
+	var reassignedToExploration int
+	if err := dbConn.QueryRow(`SELECT COUNT(*) FROM expedition_rows WHERE leg_mode_id = ?`, explorationID).Scan(&reassignedToExploration); err != nil || reassignedToExploration != 3 {
+		testingContext.Fatalf("expected all 3 rows reassigned to Exploration (%d), got %d err=%v", explorationID, reassignedToExploration, err)
+	}
+	var activeModeAfterTravelDelete int64
+	if err := dbConn.QueryRow(`SELECT active_mode_id FROM expeditions WHERE id = 10`).Scan(&activeModeAfterTravelDelete); err != nil || activeModeAfterTravelDelete != explorationID {
+		testingContext.Fatalf("expected expedition 10 active_mode_id reassigned to %d, got %d err=%v", explorationID, activeModeAfterTravelDelete, err)
+	}
+
+	// Delete down to a single mode, then verify deleting the last remaining mode is rejected.
+	for _, remainingMode := range seededModes {
+		if remainingMode.ID == fallbackID || remainingMode.ID == explorationID {
+			continue
+		}
+		if deleteErr := modes.DeleteTx(dbConn, remainingMode.ID); deleteErr != nil {
+			testingContext.Fatalf("DeleteTx %q: %v", remainingMode.Name, deleteErr)
+		}
+	}
+	if lastDelErr := modes.DeleteTx(dbConn, explorationID); lastDelErr == nil || !strings.Contains(lastDelErr.Error(), "at least one flight mode must remain") {
+		testingContext.Fatalf("expected last-mode deletion rejection, got %v", lastDelErr)
+	}
+
+	// Customize surviving Exploration, add a custom mode, and verify RestoreDefaultsTx performs a full reset of defaults while preserving custom modes.
+	if updateExpErr := modes.Update(dbConn, explorationID, "Exploration", "Custom description", "#112233"); updateExpErr != nil {
+		testingContext.Fatalf("customize Exploration before restore: %v", updateExpErr)
+	}
+	preservedCustom, createCustomErr := modes.Create(dbConn, "Buckyball", "Speedrun", "#445566")
+	if createCustomErr != nil {
+		testingContext.Fatalf("create custom mode before restore: %v", createCustomErr)
+	}
+	if restoreErr := modes.RestoreDefaultsTx(dbConn); restoreErr != nil {
+		testingContext.Fatalf("RestoreDefaultsTx: %v", restoreErr)
+	}
+	restoredModes, restoredListErr := modes.List(dbConn)
+	if restoredListErr != nil || len(restoredModes) != 5 {
+		testingContext.Fatalf("expected 5 modes after restore (4 defaults + 1 custom), got %+v err=%v", restoredModes, restoredListErr)
+	}
+	if restoredModes[0].ID != explorationID || restoredModes[0].Color != "#00E5A3" || !restoredModes[0].IsDefault || restoredModes[0].SortOrder != 0 {
+		testingContext.Fatalf("expected Exploration ID preserved and color reset to #00E5A3, got %+v", restoredModes[0])
+	}
+	if restoredModes[1].Name != "Tourism" || restoredModes[1].Color != "#00B3FF" || restoredModes[2].Name != "Travel" || restoredModes[2].Color != "#FF7100" || restoredModes[3].Name != "Operations" || restoredModes[3].Color != "#C77DFF" {
+		testingContext.Fatalf("unexpected restored defaults: %+v", restoredModes[:4])
+	}
+	if restoredModes[4].ID != preservedCustom.ID || restoredModes[4].Name != "Buckyball" || restoredModes[4].Color != "#445566" || restoredModes[4].IsDefault || restoredModes[4].SortOrder != 4 {
+		testingContext.Fatalf("expected custom mode preserved at sortOrder 4, got %+v", restoredModes[4])
+	}
+
 	// Verify DefaultFallbackModeID secondary fallbacks when Travel is renamed or modes is empty.
-	if renameErr := modes.Update(dbConn, fallbackID, "Transit", "renamed", "#FF7100"); renameErr != nil {
+	travelAfterRestoreID := restoredModes[2].ID
+	if renameErr := modes.Update(dbConn, travelAfterRestoreID, "Transit", "renamed", "#FF7100"); renameErr != nil {
 		testingContext.Fatalf("rename Travel mode: %v", renameErr)
 	}
 	if secondaryFallback := modes.DefaultFallbackModeID(dbConn); secondaryFallback <= 0 {

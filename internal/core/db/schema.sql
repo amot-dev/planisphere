@@ -111,7 +111,7 @@ CREATE TABLE IF NOT EXISTS commander_overrides (
     created_at      TEXT NOT NULL
 );
 
--- Tracking modes (Exploration / Tourism / Travel + user-defined).
+-- Tracking modes (Exploration / Tourism / Travel / Operations + user-defined).
 CREATE TABLE IF NOT EXISTS modes (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     name        TEXT NOT NULL UNIQUE COLLATE NOCASE,

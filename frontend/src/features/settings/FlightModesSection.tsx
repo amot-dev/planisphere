@@ -1,13 +1,39 @@
 import { useEffect, useRef, useState } from 'react'
-import { CreateMode, DeleteMode, GetModeUsage, UpdateMode } from '../../api/backend'
+import {
+  CreateMode,
+  DeleteMode,
+  GetModeUsage,
+  RestoreDefaultModes,
+  UpdateMode,
+} from '../../api/backend'
 import { app, modes } from '../../api/models'
 import { ModalShell } from '../../components/ui/ModalShell'
 import { SettingsCard } from '../../components/ui/SettingsCard'
 import { ED_AMBER_HEX } from '../../domain/theme'
 
+const BUILTIN_MODE_NAMES = new Set(['exploration', 'tourism', 'travel', 'operations'])
+
+function resolveFallbackModeName(modesList: modes.Mode[], excludeModeId: number): string {
+  const remainingModes = modesList.filter((modeItem) => modeItem.id !== excludeModeId)
+  const travelMode = remainingModes.find((modeItem) => modeItem.name.toLowerCase() === 'travel')
+  if (travelMode) {
+    return travelMode.name
+  }
+  const orderedRemaining = [...remainingModes].sort((firstMode, secondMode) => {
+    if (firstMode.isDefault !== secondMode.isDefault) {
+      return firstMode.isDefault ? -1 : 1
+    }
+    if (firstMode.sortOrder !== secondMode.sortOrder) {
+      return firstMode.sortOrder - secondMode.sortOrder
+    }
+    return firstMode.id - secondMode.id
+  })
+  return orderedRemaining[0]?.name ?? 'the remaining mode'
+}
+
 /**
  * FlightModesSectionProps defines the current flight modes state and callbacks
- * for creating, recoloring, and deleting custom flight modes.
+ * for creating, recoloring, deleting, and restoring default flight modes.
  */
 export interface FlightModesSectionProps {
   modesState: app.ModesState | null
@@ -37,12 +63,16 @@ export function FlightModesSection({
   const [pendingDelete, setPendingDelete] = useState<PendingModeDeletion | null>(null)
   const [loadingDeleteUsageId, setLoadingDeleteUsageId] = useState<number | null>(null)
   const [deleting, setDeleting] = useState(false)
+  const [confirmingRestore, setConfirmingRestore] = useState(false)
+  const [restoringDefaults, setRestoringDefaults] = useState(false)
   const mountedRef = useRef(true)
   const pendingColorUpdatesRef = useRef<
     Record<number, { timer: ReturnType<typeof setTimeout>; commit: () => void }>
   >({})
 
-  const isSectionBusy = loadingDeleteUsageId !== null || deleting
+  const modesList = modesState?.modes ?? []
+  const canDeleteModes = modesList.length > 1
+  const isSectionBusy = loadingDeleteUsageId !== null || deleting || restoringDefaults
   useEffect(() => {
     onBusyChange?.(isSectionBusy)
   }, [isSectionBusy, onBusyChange])
@@ -116,18 +146,71 @@ export function FlightModesSection({
     setDeleting(true)
     try {
       await DeleteMode(targetModeId)
-      setPendingDelete(null)
+      if (mountedRef.current) setPendingDelete(null)
     } catch (deleteError) {
-      onSetError(String(deleteError))
+      if (mountedRef.current) onSetError(String(deleteError))
     } finally {
-      setDeleting(false)
+      if (mountedRef.current) setDeleting(false)
     }
   }
 
+  async function handleConfirmRestoreDefaults() {
+    const builtinIdsToClear: number[] = []
+    for (const modeItem of modesList) {
+      if (BUILTIN_MODE_NAMES.has(modeItem.name.toLowerCase())) {
+        builtinIdsToClear.push(modeItem.id)
+        const existingPending = pendingColorUpdatesRef.current[modeItem.id]
+        if (existingPending) {
+          clearTimeout(existingPending.timer)
+          delete pendingColorUpdatesRef.current[modeItem.id]
+        }
+      }
+    }
+    if (builtinIdsToClear.length > 0) {
+      setColorDraftsById((previousDrafts) => {
+        const nextDrafts = { ...previousDrafts }
+        for (const modeId of builtinIdsToClear) {
+          delete nextDrafts[modeId]
+        }
+        return nextDrafts
+      })
+    }
+    onSetError('')
+    setRestoringDefaults(true)
+    try {
+      await RestoreDefaultModes()
+      if (mountedRef.current) setConfirmingRestore(false)
+    } catch (restoreError) {
+      if (mountedRef.current) onSetError(String(restoreError))
+    } finally {
+      if (mountedRef.current) setRestoringDefaults(false)
+    }
+  }
+
+  const deleteFallbackModeName = pendingDelete
+    ? resolveFallbackModeName(modesList, pendingDelete.mode.id)
+    : 'Travel'
+
   return (
-    <SettingsCard title="Flight Modes" spacingClassName="space-y-2.5">
+    <SettingsCard
+      title="Flight Modes"
+      spacingClassName="space-y-2.5"
+      headerRight={
+        <button
+          type="button"
+          disabled={isSectionBusy}
+          onClick={() => {
+            onSetError('')
+            setConfirmingRestore(true)
+          }}
+          className="ed-btn text-[10px] px-2 py-0.5"
+        >
+          RESTORE DEFAULTS
+        </button>
+      }
+    >
       <div className="divide-y divide-ed-border-subtle border border-ed-border bg-ed-void">
-        {(modesState?.modes ?? []).map((modeItem) => (
+        {modesList.map((modeItem) => (
           <div key={modeItem.id} className="p-2 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 min-w-0">
               <input
@@ -153,16 +236,15 @@ export function FlightModesSection({
                 )}
               </div>
             </div>
-            {!modeItem.isDefault && (
-              <button
-                type="button"
-                disabled={loadingDeleteUsageId === modeItem.id}
-                onClick={() => void handleRequestDeleteMode(modeItem)}
-                className="ed-btn-danger"
-              >
-                {loadingDeleteUsageId === modeItem.id ? 'CHECKING...' : 'DELETE'}
-              </button>
-            )}
+            <button
+              type="button"
+              disabled={!canDeleteModes || loadingDeleteUsageId === modeItem.id || restoringDefaults}
+              title={!canDeleteModes ? 'At least one flight mode must remain' : `Delete ${modeItem.name}`}
+              onClick={() => void handleRequestDeleteMode(modeItem)}
+              className={`ed-btn-danger ${!canDeleteModes ? 'opacity-40 cursor-not-allowed' : ''}`}
+            >
+              {loadingDeleteUsageId === modeItem.id ? 'CHECKING...' : 'DELETE'}
+            </button>
           </div>
         ))}
       </div>
@@ -252,7 +334,8 @@ export function FlightModesSection({
                   ))}
                 </div>
                 <p className="text-[11px] text-ed-text-muted">
-                  Deleting this flight mode will reassign all affected legs and expedition active modes back to Travel.
+                  Deleting this flight mode will reassign all affected legs and expedition active modes back to{' '}
+                  {deleteFallbackModeName}.
                 </p>
               </div>
             ) : (
@@ -278,6 +361,46 @@ export function FlightModesSection({
               className="ed-btn-danger"
             >
               {deleting ? 'DELETING...' : 'DELETE FLIGHT MODE'}
+            </button>
+          </div>
+        </ModalShell>
+      )}
+
+      {confirmingRestore && (
+        <ModalShell
+          title="Restore Default Flight Modes"
+          closeDisabled={restoringDefaults}
+          onClose={() => {
+            if (!restoringDefaults) setConfirmingRestore(false)
+          }}
+          maxWidth="max-w-md"
+        >
+          <div className="space-y-2 text-xs text-ed-text-body">
+            <p>
+              Restore any deleted built-in flight modes (Exploration, Tourism, Travel, and Operations)
+              and reset their descriptions, colours, and order back to factory defaults.
+            </p>
+            <p className="text-[11px] text-ed-text-muted">
+              Your custom flight modes and existing leg assignments will not be modified.
+            </p>
+          </div>
+
+          <div className="flex items-center justify-end gap-2 pt-2 border-t border-ed-border">
+            <button
+              type="button"
+              disabled={restoringDefaults}
+              onClick={() => setConfirmingRestore(false)}
+              className="ed-btn"
+            >
+              CANCEL
+            </button>
+            <button
+              type="button"
+              disabled={restoringDefaults}
+              onClick={() => void handleConfirmRestoreDefaults()}
+              className="ed-btn-primary"
+            >
+              {restoringDefaults ? 'RESTORING...' : 'RESTORE DEFAULTS'}
             </button>
           </div>
         </ModalShell>

@@ -57,14 +57,6 @@ func TestAppModesCRUDUsageDomainsAndUndo(testingContext *testing.T) {
 		testingContext.Fatalf("unexpected GetModeUsage for active mode: %+v err=%v", activeUsage, usageError)
 	}
 
-	defaultDeleteErr := testApp.DeleteMode(modesState.DefaultModeID)
-	if defaultDeleteErr == nil || !strings.Contains(defaultDeleteErr.Error(), "default modes cannot be deleted") {
-		testingContext.Fatalf("expected default-mode deletion rejection, got %v", defaultDeleteErr)
-	}
-	if rejectedChanges := eventsRecorder.TakeDataChanges(); len(rejectedChanges) != 0 {
-		testingContext.Fatalf("expected failed DeleteMode not to emit DataChanged, got %+v", rejectedChanges)
-	}
-
 	if deleteError := testApp.DeleteMode(createdMode.ID); deleteError != nil {
 		testingContext.Fatalf("DeleteMode(custom): %v", deleteError)
 	}
@@ -80,5 +72,34 @@ func TestAppModesCRUDUsageDomainsAndUndo(testingContext *testing.T) {
 	}
 	if plan := mustGetPlan(testingContext, testApp, targetExpeditionID); plan.Expedition.ActiveModeID != modesState.DefaultModeID {
 		testingContext.Fatalf("expected expedition active mode reassigned to %d, got %d", modesState.DefaultModeID, plan.Expedition.ActiveModeID)
+	}
+
+	// Delete down to a single mode, confirm last-mode deletion fails silently without DataChanged, then restore defaults.
+	survivingModeID := modesState.Modes[0].ID
+	for _, seededMode := range modesState.Modes[1:] {
+		if deleteSeededErr := testApp.DeleteMode(seededMode.ID); deleteSeededErr != nil {
+			testingContext.Fatalf("DeleteMode(%q): %v", seededMode.Name, deleteSeededErr)
+		}
+	}
+	_ = eventsRecorder.TakeDataChanges()
+
+	lastDeleteErr := testApp.DeleteMode(survivingModeID)
+	if lastDeleteErr == nil || !strings.Contains(lastDeleteErr.Error(), "at least one flight mode must remain") {
+		testingContext.Fatalf("expected last-mode deletion rejection, got %v", lastDeleteErr)
+	}
+	if rejectedChanges := eventsRecorder.TakeDataChanges(); len(rejectedChanges) != 0 {
+		testingContext.Fatalf("expected failed DeleteMode not to emit DataChanged, got %+v", rejectedChanges)
+	}
+
+	if restoreError := testApp.RestoreDefaultModes(); restoreError != nil {
+		testingContext.Fatalf("RestoreDefaultModes: %v", restoreError)
+	}
+	restoreChanges := eventsRecorder.TakeDataChanges()
+	if len(restoreChanges) != 1 || !slices.Contains(restoreChanges[0].Domains, "modes") || !slices.Contains(restoreChanges[0].Domains, "plan") || slices.Contains(restoreChanges[0].Domains, "stats") {
+		testingContext.Fatalf("expected RestoreDefaultModes to emit modes and plan without stats, got %+v", restoreChanges)
+	}
+	restoredState, restoredStateErr := testApp.GetModesState()
+	if restoredStateErr != nil || len(restoredState.Modes) != 4 {
+		testingContext.Fatalf("expected 4 modes after RestoreDefaultModes, got %+v err=%v", restoredState, restoredStateErr)
 	}
 }

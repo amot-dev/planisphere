@@ -16,9 +16,10 @@ var schemaSQL string
 var DefaultModes = []struct {
 	Name, Description, Color string
 }{
-	{"Exploration", "Dedicated deep-space surveying, system scanning, mapping, and exobiology in the black.", "#00B3FF"},
-	{"Tourism", "Visiting scenic POIs, galactic wonders, memorials, and sightseeing destinations.", "#C77DFF"},
+	{"Exploration", "Dedicated deep-space surveying, system scanning, mapping, and exobiology in the black.", "#00E5A3"},
+	{"Tourism", "Visiting scenic POIs, galactic wonders, memorials, and sightseeing destinations.", "#00B3FF"},
 	{"Travel", "High-speed transit, neutron highway sprints, and Bubble commutes.", "#FF7100"},
+	{"Operations", "Missions, tritium mining, Community Goals, engineering, and non-exploration tasks.", "#C77DFF"},
 }
 
 // DefaultExpeditionName and DefaultExpeditionDescription are seeded on first initialisation.
@@ -36,7 +37,7 @@ type migration struct {
 var migrations = []migration{
 	{
 		key:         "default_modes_seeded",
-		description: "Seed default exploration, tourism, and travel modes",
+		description: "Seed default exploration, tourism, travel, and operations modes",
 		apply:       migrateDefaultModesSeeded,
 	},
 	{
@@ -118,6 +119,11 @@ var migrations = []migration{
 		key:         "session_events_v14",
 		description: "Reset ingested_journals byte offsets once to backfill Shutdown, Music MainMenu, and exact last_timestamp",
 		apply:       migrateSessionEventsV14,
+	},
+	{
+		key:         "default_operations_mode_v15",
+		description: "Recolor untouched Exploration and Tourism defaults and seed Operations mode",
+		apply:       migrateDefaultOperationsModeV15,
 	},
 }
 
@@ -298,6 +304,48 @@ func migrateSessionEventsV14(dbConn *sql.DB) error {
 		return fmt.Errorf("reset ingested_journals offsets (session_events_v14): %w", updateError)
 	}
 	return nil
+}
+
+func migrateDefaultOperationsModeV15(dbConn *sql.DB) error {
+	return WithTx(dbConn, func(transaction *sql.Tx) error {
+		// Recolor built-in defaults only when their stored hex still matches the legacy default.
+		if _, explorationError := transaction.Exec(
+			`UPDATE modes SET color = '#00E5A3' WHERE name = 'Exploration' COLLATE NOCASE AND is_default = 1 AND UPPER(color) = '#00B3FF'`,
+		); explorationError != nil {
+			return fmt.Errorf("recolor untouched Exploration mode (v15): %w", explorationError)
+		}
+		if _, tourismError := transaction.Exec(
+			`UPDATE modes SET color = '#00B3FF' WHERE name = 'Tourism' COLLATE NOCASE AND is_default = 1 AND UPPER(color) = '#C77DFF'`,
+		); tourismError != nil {
+			return fmt.Errorf("recolor untouched Tourism mode (v15): %w", tourismError)
+		}
+
+		var existingOperationsCount int
+		if countError := transaction.QueryRow(
+			`SELECT COUNT(*) FROM modes WHERE name = 'Operations' COLLATE NOCASE`,
+		).Scan(&existingOperationsCount); countError != nil {
+			return fmt.Errorf("check existing Operations mode (v15): %w", countError)
+		}
+		if existingOperationsCount > 0 {
+			return nil
+		}
+
+		if _, shiftError := transaction.Exec(
+			`UPDATE modes SET sort_order = sort_order + 1 WHERE sort_order >= 3`,
+		); shiftError != nil {
+			return fmt.Errorf("shift mode sort_order for Operations (v15): %w", shiftError)
+		}
+		operationsMode := DefaultModes[3]
+		nowTimestamp := time.Now().UTC().Format("2006-01-02T15:04:05Z")
+		if _, insertError := transaction.Exec(
+			`INSERT INTO modes(name, description, color, is_default, sort_order, created_at)
+			 VALUES(?, ?, ?, 1, 3, ?)`,
+			operationsMode.Name, operationsMode.Description, operationsMode.Color, nowTimestamp,
+		); insertError != nil {
+			return fmt.Errorf("seed Operations mode (v15): %w", insertError)
+		}
+		return nil
+	})
 }
 
 type legacyModeWindow struct {

@@ -42,7 +42,9 @@ describe('FlightModesSection delete confirmation', () => {
       }),
     )
 
-    const deleteButton = mounted.findButtonByText('DELETE', { exact: true })
+    const deleteButton = mounted.container.querySelector(
+      'button[title="Delete Buckyball"]',
+    ) as HTMLButtonElement
     await act(async () => {
       deleteButton.click()
       await Promise.resolve()
@@ -67,6 +69,99 @@ describe('FlightModesSection delete confirmation', () => {
     })
 
     expect(spies.DeleteMode).toHaveBeenCalledWith(9)
+  })
+
+  it('resolves dynamic fallback name when deleting Travel, disables deleting the last mode, and restores defaults after confirmation', async () => {
+    const { spies } = installWailsAppMock({
+      GetModeUsage: async () => [
+        modes.ExpeditionUsage.createFrom({
+          expeditionId: 21,
+          expeditionName: 'Bubble Sprint',
+          status: 'active',
+          legCount: 2,
+          isActiveMode: true,
+        }),
+      ],
+      DeleteMode: async () => {},
+      RestoreDefaultModes: async () => {},
+      UpdateMode: async () => {},
+    })
+
+    const multiModeState = app.ModesState.createFrom({
+      modes: [
+        { id: 1, name: 'Exploration', description: '', color: '#00E5A3', isDefault: true, sortOrder: 0 },
+        { id: 3, name: 'Travel', description: '', color: '#FF7100', isDefault: true, sortOrder: 2 },
+      ],
+    })
+
+    const mounted = mountTestRoot(
+      createElement(FlightModesSection, {
+        modesState: multiModeState,
+        onSetError: () => {},
+      }),
+    )
+
+    const deleteTravelButton = mounted.container.querySelector(
+      'button[title="Delete Travel"]',
+    ) as HTMLButtonElement
+    await act(async () => {
+      deleteTravelButton.click()
+      await Promise.resolve()
+    })
+
+    expect(spies.GetModeUsage).toHaveBeenCalledWith(3)
+    expect(mounted.container.textContent).toContain(
+      'reassign all affected legs and expedition active modes back to Exploration',
+    )
+
+    const cancelDeleteButton = mounted.findButtonByText('CANCEL', { exact: true })
+    act(() => {
+      cancelDeleteButton.click()
+    })
+
+    // Stage a pending built-in colour change, then confirm Restore Defaults and verify the pending update is cancelled.
+    const explorationColorInput = mounted.container.querySelector(
+      'input[title="Change colour for Exploration"]',
+    ) as HTMLInputElement
+    act(() => {
+      setFormControlValue(explorationColorInput, '#112233')
+    })
+
+    const restoreTrigger = mounted.findButtonByText('RESTORE DEFAULTS', { exact: true })
+    act(() => {
+      restoreTrigger.click()
+    })
+    expect(mounted.container.textContent).toContain('Restore Default Flight Modes')
+
+    const confirmRestoreButtons = Array.from(mounted.container.querySelectorAll('button')).filter(
+      (button) => button.textContent?.trim() === 'RESTORE DEFAULTS',
+    )
+    const confirmRestoreButton = confirmRestoreButtons[confirmRestoreButtons.length - 1]
+    await act(async () => {
+      confirmRestoreButton.click()
+      await Promise.resolve()
+    })
+
+    expect(spies.RestoreDefaultModes).toHaveBeenCalledTimes(1)
+    expect(spies.UpdateMode).not.toHaveBeenCalled()
+
+    // Re-render with a single surviving mode and verify its Delete button is disabled.
+    const singleModeState = app.ModesState.createFrom({
+      modes: [
+        { id: 1, name: 'Exploration', description: '', color: '#00E5A3', isDefault: true, sortOrder: 0 },
+      ],
+    })
+    mounted.rerender(
+      createElement(FlightModesSection, {
+        modesState: singleModeState,
+        onSetError: () => {},
+      }),
+    )
+    const disabledDeleteButton = mounted.container.querySelector(
+      'button[title="At least one flight mode must remain"]',
+    ) as HTMLButtonElement
+    expect(disabledDeleteButton).not.toBeNull()
+    expect(disabledDeleteButton.disabled).toBe(true)
   })
 
   it('flushes pending debounced color updates on unmount without invoking onSetError after unmount', async () => {
