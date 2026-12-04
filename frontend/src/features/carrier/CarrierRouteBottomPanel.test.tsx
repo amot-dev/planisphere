@@ -186,6 +186,29 @@ describe('CarrierRouteModal and CarrierRouteBottomPanel', () => {
     expect(spanshAllRecordedHtml).toContain('>MARK FC STOP ARRIVAL</button>')
     expect(spanshAllRecordedHtml).not.toMatch(/disabled=""[^>]*>MARK FC STOP ARRIVAL/)
 
+    const overriddenDestFinalHtml = renderCarrierPanel({
+      route: plottedSpanshRoute,
+      jumpIndex: 1,
+      manualMode: false,
+      hasNextFcStop: true,
+      nextFcStopSystem: 'Beagle Point',
+      routedStopSystem: 'Beagle Point',
+    })
+    expect(overriddenDestFinalHtml).toContain(
+      'title="Complete final carrier jump to Colonia and close the carrier router"',
+    )
+
+    const overriddenDestAllRecordedHtml = renderCarrierPanel({
+      route: plottedSpanshRoute,
+      jumpIndex: 2,
+      manualMode: false,
+      hasNextFcStop: true,
+      nextFcStopSystem: 'Beagle Point',
+      routedStopSystem: 'Beagle Point',
+    })
+    expect(overriddenDestAllRecordedHtml).toContain('>CLOSE ROUTER</button>')
+    expect(overriddenDestAllRecordedHtml).toContain('title="Close the carrier router"')
+
     const manualArrivalBusyHtml = renderCarrierPanel({
       route: expedition.CarrierRouteResult.createFrom({
         origin: 'Sol',

@@ -439,6 +439,7 @@ export const ExpeditionPlanner = memo(function ExpeditionPlanner({
           manualMode={carrierRoute.isManualCarrierRoute}
           hasNextFcStop={Boolean(carrierRoute.nextFcStopEntry)}
           nextFcStopSystem={carrierRoute.nextFcStopSystem}
+          routedStopSystem={carrierRoute.routedStopSystem}
           onCancelRoute={carrierRoute.handleCancelCarrierRoute}
           onToggleManualMode={carrierRoute.switchActiveRouteToManualMode}
           onCompleteSpanshJump={carrierRoute.handleCompleteSpanshJump}

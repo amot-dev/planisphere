@@ -15,6 +15,7 @@ import {
 import { expedition } from '../../api/models'
 import { createBusyTaskTracker, type BusyTaskTracker } from '../../hooks/useBusyTasks'
 import { useCopyFeedback } from '../../hooks/useCopyFeedback'
+import { normalizeCarrierSystemKey } from './CarrierRouteBottomPanel'
 import type { CarrierRoutePromptState } from './CarrierRouteModal'
 
 /** NextCarrierStopEntry pairs the next unarrived Fleet Carrier stop row with its row index. */
@@ -329,8 +330,15 @@ function useCarrierPanelCallbacks(
     const allRecorded = currentJumpIndex >= totalJumps
     const currentHop = allRecorded ? null : currentRoute.jumps[currentJumpIndex]
     if (currentHop && (currentRoute.depotTritium ?? 1000) < currentHop.tritiumUsed) return
+    const routedStopRow = currentPlan.routedCarrierStopRowId
+      ? currentPlan.rows?.find((rowView) => rowView?.row?.id === currentPlan.routedCarrierStopRowId)?.row
+      : undefined
+    const destinationKey = normalizeCarrierSystemKey(currentRoute.destination)
+    const marksStopArrival = Boolean(
+      routedStopRow && destinationKey && destinationKey === normalizeCarrierSystemKey(routedStopRow.systemName),
+    )
     await runCarrierAction((expeditionId) => CompleteSpanshCarrierJump(expeditionId), {
-      busyMessage: allRecorded ? 'MARKING CARRIER ARRIVAL' : 'LOGGING CARRIER JUMP',
+      busyMessage: allRecorded ? (marksStopArrival ? 'MARKING CARRIER ARRIVAL' : 'CLOSING CARRIER ROUTE') : 'LOGGING CARRIER JUMP',
       syncDrafts: true,
       allowNull: true,
     })
@@ -444,6 +452,8 @@ export function useCarrierRoute({
     isManualCarrierRoute: isManualCarrierRouteState(routeState),
     nextFcStopEntry,
     nextFcStopSystem: nextFcStopEntry ? (nextFcStopEntry.row.systemName ?? '').trim() : '',
+    routedStopSystem:
+      routedCarrierStopIndex >= 0 ? (plan?.rows?.[routedCarrierStopIndex]?.row.systemName ?? '').trim() : '',
     routedCarrierStopIndex,
     manualDistanceInput: drafts.draftInputs.distance,
     manualTritiumInput: drafts.draftInputs.tritium,

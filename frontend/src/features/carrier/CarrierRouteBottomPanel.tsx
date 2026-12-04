@@ -14,6 +14,7 @@ export interface CarrierRouteBottomPanelProps {
   manualMode: boolean
   hasNextFcStop?: boolean
   nextFcStopSystem?: string
+  routedStopSystem?: string
   onCancelRoute?: () => void
   onToggleManualMode: () => void
   onCompleteSpanshJump: () => void
@@ -34,6 +35,14 @@ export interface CarrierRouteBottomPanelProps {
 }
 
 /**
+ * normalizeCarrierSystemKey normalizes a star system name for case-insensitive
+ * and whitespace-insensitive comparison between Spansh routes and FC stops.
+ */
+export function normalizeCarrierSystemKey(systemName: string | undefined): string {
+  return (systemName ?? '').trim().replace(/\s+/g, ' ').toLowerCase()
+}
+
+/**
  * CarrierRouteBottomPanel renders the active fleet carrier navigation drawer,
  * supporting both Spansh 500 Ly calculated routes and manual jump logging.
  */
@@ -43,6 +52,7 @@ export const CarrierRouteBottomPanel = memo(function CarrierRouteBottomPanel({
   manualMode,
   hasNextFcStop,
   nextFcStopSystem,
+  routedStopSystem,
   onCancelRoute,
   onToggleManualMode,
   onCompleteSpanshJump,
@@ -74,6 +84,16 @@ export const CarrierRouteBottomPanel = memo(function CarrierRouteBottomPanel({
       : ''
   const destinationDisplay = destinationSystem || '???'
   const canMarkArrival = effectiveHasNextFcStop && Boolean(destinationSystem)
+  const targetStopSystem = routedStopSystem ?? nextFcStopSystem
+  const normalizedRouteDestination = normalizeCarrierSystemKey(destinationSystem)
+  const marksStopArrival =
+    !manualMode &&
+    Boolean(routedStopSystem !== undefined ? routedStopSystem.trim() : effectiveHasNextFcStop) &&
+    normalizedRouteDestination !== '' &&
+    normalizedRouteDestination ===
+      normalizeCarrierSystemKey(
+        targetStopSystem !== undefined ? targetStopSystem : destinationSystem,
+      )
   const currentDepot =
     depotTritium !== undefined
       ? depotTritium
@@ -99,6 +119,7 @@ export const CarrierRouteBottomPanel = memo(function CarrierRouteBottomPanel({
           jumps={jumps}
           jumpIndex={jumpIndex}
           destinationDisplay={destinationDisplay}
+          marksStopArrival={marksStopArrival}
           currentDepot={currentDepot}
           loggingJump={loggingJump}
           copiedNextJump={copiedNextJump}

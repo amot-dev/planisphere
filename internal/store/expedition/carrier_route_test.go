@@ -204,6 +204,20 @@ func TestResolveStartSystemStopLocksAndBuildPlanRouteEmbedding(testingContext *t
 	if gotArrivalID := expedition.ResolveArrivalTargetRowID(rows, planView.ActiveCarrierRoute); gotArrivalID != firstStopRow.ID {
 		testingContext.Fatalf("ResolveArrivalTargetRowID fallback = %d, want %d", gotArrivalID, firstStopRow.ID)
 	}
+	casedRoute := *planView.ActiveCarrierRoute
+	casedRoute.TargetRowID = firstStopRow.ID
+	casedRoute.Route.Destination = "  gandharvi "
+	if gotCasedID := expedition.ResolveArrivalTargetRowID(rows, &casedRoute); gotCasedID != firstStopRow.ID {
+		testingContext.Fatalf("ResolveArrivalTargetRowID case-insensitive match = %d, want %d", gotCasedID, firstStopRow.ID)
+	}
+	overriddenRoute := casedRoute
+	overriddenRoute.Route.Destination = "Rohini"
+	if gotMismatchID := expedition.ResolveArrivalTargetRowID(rows, &overriddenRoute); gotMismatchID != 0 {
+		testingContext.Fatalf("ResolveArrivalTargetRowID mismatched destination = %d, want 0", gotMismatchID)
+	}
+	if gotNoStopsID := expedition.ResolveArrivalTargetRowID(rows[:2], &casedRoute); gotNoStopsID != 0 {
+		testingContext.Fatalf("ResolveArrivalTargetRowID with no pending FC stops = %d, want 0", gotNoStopsID)
+	}
 
 	// validateFCStopAgainstActiveRoute blocks toggling FCStop at or before firstStopRow even when TargetRowID == 0.
 	if _, err := expedition.UpdateRowTx(databaseConnection, expedition.RowPatch{ID: firstStopRow.ID, FCStop: &flagFalse}); err == nil || !strings.Contains(err.Error(), "active routed stop") {

@@ -192,7 +192,12 @@ func spanshJumpUndoLabel(beforeSnapshot expedition.Snapshot) string {
 	var parsedState ActiveCarrierRouteState
 	if beforeSnapshot.ActiveCarrierRouteJSON != "" && json.Unmarshal([]byte(beforeSnapshot.ActiveCarrierRouteJSON), &parsedState) == nil {
 		if normalized := expedition.NormalizeActiveCarrierRoute(&parsedState); normalized != nil && normalized.JumpIndex+1 >= len(normalized.Route.Jumps) {
-			return "Complete Carrier Arrival"
+			if expedition.ResolveArrivalTargetRowID(beforeSnapshot.Rows, normalized) > 0 {
+				return "Complete Carrier Arrival"
+			}
+			if normalized.JumpIndex >= len(normalized.Route.Jumps) {
+				return "Complete Carrier Route"
+			}
 		}
 	}
 	return "Log Carrier Jump"

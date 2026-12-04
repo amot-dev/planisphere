@@ -10,6 +10,7 @@ import (
 
 	"planisphere/internal/core/db"
 	"planisphere/internal/reference"
+	"planisphere/internal/replay"
 )
 
 // CarrierRoutePromptDefaults holds pre-resolved default form values for
@@ -143,6 +144,8 @@ func ResolveRoutedCarrierStopRowID(rows []Row, nextFCStopRowID int64, activeRout
 // ResolveArrivalTargetRowID resolves the waypoint row ID to mark arrived when
 // completing a Fleet Carrier route, preferring an active Spansh route's target
 // row when still present in rows and falling back to the next unarrived FC stop.
+// For Spansh routes, arrival is only marked when the plotted destination matches
+// the resolved stop's star system.
 func ResolveArrivalTargetRowID(rows []Row, activeRoute *ActiveCarrierRouteState) int64 {
 	nextFCStopIndex := resolveNextFCStopIndex(rows, 0)
 	var nextFCStopRowID int64
@@ -152,10 +155,20 @@ func ResolveArrivalTargetRowID(rows []Row, activeRoute *ActiveCarrierRouteState)
 	if activeRoute == nil || activeRoute.IsManualMode() {
 		return nextFCStopRowID
 	}
-	if activeRoute.TargetRowID > 0 && indexOf(rows, activeRoute.TargetRowID) >= 0 {
-		return activeRoute.TargetRowID
+	targetIndex := nextFCStopIndex
+	if activeRoute.TargetRowID > 0 {
+		if matchedIndex := indexOf(rows, activeRoute.TargetRowID); matchedIndex >= 0 {
+			targetIndex = matchedIndex
+		}
 	}
-	return nextFCStopRowID
+	if targetIndex < 0 {
+		return 0
+	}
+	routeDestination := replay.NormalizeSystemKey(activeRoute.Route.Destination)
+	if routeDestination == "" || routeDestination != replay.NormalizeSystemKey(rows[targetIndex].SystemName) {
+		return 0
+	}
+	return rows[targetIndex].ID
 }
 
 // RecalculateRouteDepotFuel updates the carrier depot tritium level and optional

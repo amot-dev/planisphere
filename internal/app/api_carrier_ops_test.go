@@ -298,6 +298,37 @@ func TestAppUndoRedoCarrierRouteJumpsAndArrival(testingContext *testing.T) {
 	if restoredRoute := mustGetActiveCarrierRoute(testingContext, testApp, createdExp.ID); restoredRoute == nil || restoredRoute.ManualLegJumps != 1 {
 		testingContext.Fatalf("expected manual route restored with 1 jump after undoing clear, got %+v", restoredRoute)
 	}
+	if err := testApp.ClearActiveCarrierRouteWithUndo(createdExp.ID); err != nil {
+		testingContext.Fatalf("ClearActiveCarrierRouteWithUndo before detour test: %v", err)
+	}
+
+	// Overriding destination in Spansh modal logs jumps and clears the route without marking the FC stop arrived.
+	secondStopRow, err := testApp.AddRow(createdExp.ID, stopRow.ID, expedition.RowWaypoint, 0)
+	if err != nil {
+		testingContext.Fatalf("AddRow second stop: %v", err)
+	}
+	secondStopSystem := "Beagle Point"
+	if err := testApp.UpdateRow(expedition.RowPatch{ID: secondStopRow.ID, SystemName: &secondStopSystem, FCStop: &fcStop}); err != nil {
+		testingContext.Fatalf("UpdateRow second stop: %v", err)
+	}
+	querySpanshCarrierRoute = func(_ context.Context, _, destination string, _, depotTritium int) ([]spansh.RouteJump, error) {
+		return []spansh.RouteJump{{SystemName: destination, DistanceLy: 495, TritiumUsed: 75, FuelInTank: depotTritium}}, nil
+	}
+	if _, err := testApp.StartCarrierRoute(createdExp.ID, secondStopRow.ID, "Colonia", "Rohini", 5000, "player", 1000); err != nil {
+		testingContext.Fatalf("StartCarrierRoute overridden destination: %v", err)
+	}
+	if detourEndState, detourErr := testApp.CompleteSpanshCarrierJump(createdExp.ID); detourErr != nil || detourEndState != nil {
+		testingContext.Fatalf("CompleteSpanshCarrierJump overridden destination: state=%+v err=%v", detourEndState, detourErr)
+	}
+	detourPlan := mustGetPlan(testingContext, testApp, createdExp.ID)
+	if detourPlan.Rows[2].Row.FCArrived || detourPlan.ActiveCarrierRoute != nil || detourPlan.Expedition.Adjustments.CarrierJumps != 4 {
+		testingContext.Fatalf("expected Beagle Point still pending with 4 total carrier jumps and cleared route, got arrived=%v jumps=%d route=%+v",
+			detourPlan.Rows[2].Row.FCArrived, detourPlan.Expedition.Adjustments.CarrierJumps, detourPlan.ActiveCarrierRoute)
+	}
+	undoDetourJump, err := testApp.UndoExpedition(createdExp.ID)
+	if err != nil || !undoDetourJump.Applied || undoDetourJump.Label != "Log Carrier Jump" {
+		testingContext.Fatalf("expected overridden final jump undo label Log Carrier Jump, got res=%+v err=%v", undoDetourJump, err)
+	}
 }
 
 func TestSwitchCarrierRouteToManualAndSaveDraftInputs(testingContext *testing.T) {

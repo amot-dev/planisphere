@@ -10,6 +10,7 @@ export interface SpanshCarrierStepViewProps {
   jumps: expedition.CarrierRouteJump[]
   jumpIndex: number
   destinationDisplay: string
+  marksStopArrival?: boolean
   currentDepot: number
   loggingJump: boolean
   copiedNextJump: boolean
@@ -27,6 +28,7 @@ export function SpanshCarrierStepView({
   jumps,
   jumpIndex,
   destinationDisplay,
+  marksStopArrival = true,
   currentDepot,
   loggingJump,
   copiedNextJump,
@@ -155,17 +157,25 @@ export function SpanshCarrierStepView({
             isDepotInsufficient
               ? `Refill required: Fuel depot (${formatInt(currentDepot)} t) is insufficient for this jump (${formatInt(hopTritiumRequired)} t)`
               : allJumpsRecorded
-                ? `Mark Fleet Carrier arrival at ${destinationDisplay} and close the carrier router`
+                ? marksStopArrival
+                  ? `Mark Fleet Carrier arrival at ${destinationDisplay} and close the carrier router`
+                  : 'Close the carrier router'
                 : isFinalJump
-                  ? `Complete final carrier jump to ${destinationDisplay} and mark waypoint arrival`
+                  ? marksStopArrival
+                    ? `Complete final carrier jump to ${destinationDisplay} and mark waypoint arrival`
+                    : `Complete final carrier jump to ${destinationDisplay} and close the carrier router`
                   : undefined
           }
           className={isFinalJump ? 'ed-btn-cyan' : 'ed-btn-primary'}
         >
           {allJumpsRecorded
             ? loggingJump
-              ? 'MARKING ARRIVAL...'
-              : 'MARK FC STOP ARRIVAL'
+              ? marksStopArrival
+                ? 'MARKING ARRIVAL...'
+                : 'CLOSING...'
+              : marksStopArrival
+                ? 'MARK FC STOP ARRIVAL'
+                : 'CLOSE ROUTER'
             : loggingJump
               ? 'LOGGING JUMP...'
               : `COMPLETE JUMP #${activeHopIndex + 1}`}
