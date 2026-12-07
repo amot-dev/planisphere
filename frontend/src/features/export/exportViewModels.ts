@@ -275,14 +275,28 @@ export function buildWaypointsViewModel(
     ...WAYPOINT_OPTIONAL_COLUMNS.filter((column) => selectedColumns.has(column.id)).map((column) => column.headerLabel),
   ]
   const rows: WaypointTableRowViewModel[] = []
+  // Defer region dividers in visited-only scope until a visited waypoint confirms the section is non-empty.
+  let pendingRegionHeader: WaypointTableRowViewModel | null = null
   for (const rowView of exportData.plan.rows ?? []) {
     if (rowView.row.rowType === 'region') {
-      if (selectedColumns.has('regionHeaders')) {
-        rows.push({ kind: 'region', rowId: rowView.row.id, regionTitle: rowView.regionName || 'Galactic Region' })
+      if (!selectedColumns.has('regionHeaders')) continue
+      const regionHeaderRow: WaypointTableRowViewModel = {
+        kind: 'region',
+        rowId: rowView.row.id,
+        regionTitle: rowView.regionName || 'Galactic Region',
+      }
+      if (config.waypointsScope === 'visited') {
+        pendingRegionHeader = regionHeaderRow
+      } else {
+        rows.push(regionHeaderRow)
       }
       continue
     }
     if (config.waypointsScope === 'visited' && !rowView.row.visitedAt) continue
+    if (pendingRegionHeader) {
+      rows.push(pendingRegionHeader)
+      pendingRegionHeader = null
+    }
     rows.push(buildWaypointEntryRow(rowView, detailsByRowId.get(rowView.row.id)))
   }
 

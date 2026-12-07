@@ -1,5 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
+import { expedition } from '../../../api/models'
 import { buildSampleExportData, buildSamplePlaytimeExportData } from '../../../test/fixtures/exportFixtures'
 import { defaultMetricsForSection, type ExportBlockConfig } from '../exportTypes'
 import { buildHighlightsViewModel } from '../exportViewModels'
@@ -277,5 +278,71 @@ describe('ExportBlockRenderer', () => {
     expect(waypointsMarkup).toContain('<th>Duration</th><th>In-Game</th>')
     expect(waypointsMarkup).toContain('1d 02h 00m')
     expect(waypointsMarkup).toContain('3h 15m')
+  })
+
+  it('omits empty and future unvisited region headers in visited-only Waypoints while keeping all headers in fullPlan', () => {
+    const baseExportData = buildSampleExportData()
+    const [originRegionRow, solRow, alphaRimRow, betaCrossingRow, odinBeaconRow, futureStarRow] =
+      baseExportData.plan.rows
+    const sampleExportData = buildSampleExportData({
+      plan: expedition.PlanView.createFrom({
+        ...baseExportData.plan,
+        rows: [
+          originRegionRow,
+          solRow,
+          alphaRimRow,
+          betaCrossingRow,
+          { row: { id: 101, rowType: 'region', regionId: 17 }, number: 0, regionName: 'Temple' },
+          { row: { id: 102, rowType: 'region', regionId: 2 }, number: 0, regionName: 'Empyrean Straits' },
+          odinBeaconRow,
+          { row: { id: 103, rowType: 'region', regionId: 5 }, number: 0, regionName: 'Norma Arm' },
+          futureStarRow,
+          { row: { id: 104, rowType: 'region', regionId: 6 }, number: 0, regionName: 'Arcadian Stream' },
+          { row: { id: 105, rowType: 'region', regionId: 40 }, number: 0, regionName: 'The Abyss' },
+        ],
+      }),
+    })
+
+    const visitedWaypointsMarkup = renderToStaticMarkup(
+      <ExportBlockRenderer
+        exportData={sampleExportData}
+        config={{
+          kind: 'waypoints',
+          waypointsScope: 'visited',
+          selectedColumns: ['regionHeaders', 'timestamps'],
+        }}
+      />,
+    )
+    expect(visitedWaypointsMarkup).toContain('<tr class="ed-exp-region-row"><td colSpan="3">Inner Orion Spur</td></tr>')
+    expect(visitedWaypointsMarkup).toContain('<tr class="ed-exp-region-row"><td colSpan="3">Empyrean Straits</td></tr>')
+    expect(visitedWaypointsMarkup).not.toContain('Temple')
+    expect(visitedWaypointsMarkup).not.toContain('Norma Arm')
+    expect(visitedWaypointsMarkup).not.toContain('Arcadian Stream')
+    expect(visitedWaypointsMarkup).not.toContain('The Abyss')
+    expect(visitedWaypointsMarkup).not.toContain('Future Star')
+
+    const fullPlanWaypointsMarkup = renderToStaticMarkup(
+      <ExportBlockRenderer
+        exportData={sampleExportData}
+        config={{
+          kind: 'waypoints',
+          waypointsScope: 'fullPlan',
+          selectedColumns: ['regionHeaders', 'timestamps'],
+        }}
+      />,
+    )
+    for (const expectedRegionTitle of [
+      'Inner Orion Spur',
+      'Temple',
+      'Empyrean Straits',
+      'Norma Arm',
+      'Arcadian Stream',
+      'The Abyss',
+    ]) {
+      expect(fullPlanWaypointsMarkup).toContain(
+        `<tr class="ed-exp-region-row"><td colSpan="3">${expectedRegionTitle}</td></tr>`,
+      )
+    }
+    expect(fullPlanWaypointsMarkup).toContain('Future Star')
   })
 })

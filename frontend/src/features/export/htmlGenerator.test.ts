@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { expedition } from '../../api/models'
 import { createQuickShareCart } from './exportMetrics'
 import { defaultMetricsForSection } from './exportTypes'
 import { generateSelfContainedHtmlReport } from './htmlGenerator'
@@ -137,5 +138,64 @@ describe('htmlGenerator', () => {
     expect(html).toContain('2h 30m')
     expect(html).toContain('<th>Duration</th><th>In-Game</th>')
     expect(html).toContain('<td class="mono small">3h 15m</td>')
+  })
+
+  it('omits empty and future unvisited region headers in visited-only HTML Waypoints tables while keeping them in fullPlan', () => {
+    const baseExportData = buildSampleExportData()
+    const [originRegionRow, solRow, alphaRimRow, betaCrossingRow, odinBeaconRow, futureStarRow] =
+      baseExportData.plan.rows
+    const sampleExportData = buildSampleExportData({
+      plan: expedition.PlanView.createFrom({
+        ...baseExportData.plan,
+        rows: [
+          originRegionRow,
+          solRow,
+          alphaRimRow,
+          betaCrossingRow,
+          { row: { id: 101, rowType: 'region', regionId: 17 }, number: 0, regionName: 'Temple' },
+          { row: { id: 102, rowType: 'region', regionId: 2 }, number: 0, regionName: 'Empyrean Straits' },
+          odinBeaconRow,
+          { row: { id: 103, rowType: 'region', regionId: 5 }, number: 0, regionName: 'Norma Arm' },
+          futureStarRow,
+          { row: { id: 104, rowType: 'region', regionId: 6 }, number: 0, regionName: 'Arcadian Stream' },
+          { row: { id: 105, rowType: 'region', regionId: 40 }, number: 0, regionName: 'The Abyss' },
+        ],
+      }),
+    })
+
+    const visitedReportHtml = generateSelfContainedHtmlReport(
+      sampleExportData,
+      createQuickShareCart(sampleExportData),
+    )
+    expect(visitedReportHtml).toContain('<tr class="region-row"><td colspan="9">Inner Orion Spur</td></tr>')
+    expect(visitedReportHtml).toContain('<tr class="region-row"><td colspan="9">Empyrean Straits</td></tr>')
+    expect(visitedReportHtml).not.toContain('Temple')
+    expect(visitedReportHtml).not.toContain('Norma Arm')
+    expect(visitedReportHtml).not.toContain('Arcadian Stream')
+    expect(visitedReportHtml).not.toContain('The Abyss')
+
+    const fullPlanReportHtml = generateSelfContainedHtmlReport(sampleExportData, [
+      expandCartItem(
+        sampleExportData,
+        {
+          kind: 'waypoints',
+          waypointsScope: 'fullPlan',
+          selectedColumns: ['regionHeaders', 'timestamps'],
+        },
+        'waypoints-full',
+      ),
+    ])
+    for (const expectedRegionTitle of [
+      'Inner Orion Spur',
+      'Temple',
+      'Empyrean Straits',
+      'Norma Arm',
+      'Arcadian Stream',
+      'The Abyss',
+    ]) {
+      expect(fullPlanReportHtml).toContain(
+        `<tr class="region-row"><td colspan="3">${expectedRegionTitle}</td></tr>`,
+      )
+    }
   })
 })
