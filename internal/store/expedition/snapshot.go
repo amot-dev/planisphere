@@ -305,7 +305,8 @@ func remapDeletedModeIDs(transaction *sql.Tx, targetExpedition *Expedition, targ
 	for _, modeItem := range modeList {
 		existingModeIDs[modeItem.ID] = true
 	}
-	fallbackModeID := resolvePlanFallbackModeID(modeList)
+	fallbackMode, _ := modes.SelectFallback(modeList, modes.UnassignedID)
+	fallbackModeID := fallbackMode.ID
 	if targetExpedition.ActiveModeID > 0 && !existingModeIDs[targetExpedition.ActiveModeID] {
 		targetExpedition.ActiveModeID = fallbackModeID
 	}

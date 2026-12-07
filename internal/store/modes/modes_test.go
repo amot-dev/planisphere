@@ -254,4 +254,21 @@ func TestModesCRUDUsageAndFallback(testingContext *testing.T) {
 	if emptyFallback := modes.DefaultFallbackModeID(dbConn); emptyFallback != modes.UnassignedID {
 		testingContext.Fatalf("expected UnassignedID (0) when modes table is empty, got %d", emptyFallback)
 	}
+
+	fallbackCandidates := []modes.Mode{
+		{ID: 1, Name: "Custom", IsDefault: false, SortOrder: 0},
+		{ID: 4, Name: "Operations", IsDefault: true, SortOrder: 2},
+		{ID: 5, Name: "Tourism", IsDefault: true, SortOrder: 1},
+		{ID: 2, Name: "Exploration", IsDefault: true, SortOrder: 1},
+		{ID: 3, Name: "travel", IsDefault: false, SortOrder: 5},
+	}
+	if selectedMode, found := modes.SelectFallback(fallbackCandidates, modes.UnassignedID); !found || selectedMode.ID != 3 {
+		testingContext.Fatalf("SelectFallback should prefer Travel (3), got (%+v, %v)", selectedMode, found)
+	}
+	if selectedMode, found := modes.SelectFallback(fallbackCandidates, 3); !found || selectedMode.ID != 2 {
+		testingContext.Fatalf("SelectFallback excluding Travel should pick lowest-(SortOrder,ID) default (2), got (%+v, %v)", selectedMode, found)
+	}
+	if selectedMode, found := modes.SelectFallback(fallbackCandidates[:1], 1); found || selectedMode.ID != modes.UnassignedID {
+		testingContext.Fatalf("SelectFallback with all modes excluded should return false, got (%+v, %v)", selectedMode, found)
+	}
 }

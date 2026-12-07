@@ -92,6 +92,6 @@ func (app *App) RestoreDefaultModes() error {
 	}); restoreError != nil {
 		return restoreError
 	}
-	app.publishApp(0, events.AppModesChanged)
+	app.publishApp(0, events.AppModesChanged, events.AppExpeditionModesChanged)
 	return nil
 }

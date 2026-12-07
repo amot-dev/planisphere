@@ -74,8 +74,13 @@ describe('StartExpeditionModal', () => {
         }),
     )
     const unmountedModal = mountTestRoot(
-      createElement(StartExpeditionModal, { expeditionId: 6, onClose: () => {} }),
+      createElement(StartExpeditionModal, {
+        expeditionId: 6,
+        modesList: [makeMode({ id: 1, name: 'Exploration', isDefault: true }), makeMode({ id: 3, name: 'Travel', isDefault: true })],
+        onClose: () => {},
+      }),
     )
+    expect((unmountedModal.container.querySelector('select[aria-label="Starting flight mode"]') as HTMLSelectElement).value).toBe('3')
     unmountedModal.unmount()
     await act(async () => {
       rejectCandidates(new Error('aborted'))

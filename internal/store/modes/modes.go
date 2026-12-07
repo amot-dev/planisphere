@@ -3,6 +3,7 @@
 package modes
 
 import (
+	"cmp"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -286,6 +287,27 @@ func restoreDefaults(transaction *sql.Tx) error {
 		}
 	}
 	return nil
+}
+
+// SelectFallback returns the preferred fallback mode excluding excludeModeID ("Travel", then default, SortOrder, ID).
+func SelectFallback(modeList []Mode, excludeModeID int64) (Mode, bool) {
+	var bestMode Mode
+	bestRank := 3
+	for _, modeItem := range modeList {
+		if modeItem.ID == excludeModeID {
+			continue
+		}
+		candidateRank := 2
+		if strings.EqualFold(modeItem.Name, "Travel") {
+			candidateRank = 0
+		} else if modeItem.IsDefault {
+			candidateRank = 1
+		}
+		if cmp.Or(cmp.Compare(candidateRank, bestRank), cmp.Compare(modeItem.SortOrder, bestMode.SortOrder), cmp.Compare(modeItem.ID, bestMode.ID)) < 0 {
+			bestMode, bestRank = modeItem, candidateRank
+		}
+	}
+	return bestMode, bestRank < 3
 }
 
 // DefaultFallbackModeID returns the mode ID used whenever no explicit flight

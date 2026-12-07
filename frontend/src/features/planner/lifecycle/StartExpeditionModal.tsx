@@ -30,7 +30,9 @@ function resolveDefaultModeId(
   if (defaultModeId > 0 && modesList.some((modeItem) => modeItem.id === defaultModeId)) {
     return defaultModeId
   }
-  const defaultMode = modesList.find((modeItem) => modeItem.isDefault)
+  const defaultMode =
+    modesList.find((modeItem) => modeItem.name.toLowerCase() === 'travel') ??
+    modesList.find((modeItem) => modeItem.isDefault)
   return defaultMode?.id ?? modesList[0]?.id ?? 0
 }
 

@@ -4,6 +4,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	stats "planisphere/internal/replay/stats"
 )
 
 func TestAppModesCRUDUsageDomainsAndUndo(testingContext *testing.T) {
@@ -91,15 +93,38 @@ func TestAppModesCRUDUsageDomainsAndUndo(testingContext *testing.T) {
 		testingContext.Fatalf("expected failed DeleteMode not to emit DataChanged, got %+v", rejectedChanges)
 	}
 
+	startExpeditionAtOrigin(testingContext, testApp, targetExpeditionID, "Sol")
+	insertTestJournalEvent(testingContext, testApp, "2026-01-01T00:05:00Z", "FSDJump", "restore-mode-jump",
+		`{"timestamp":"2026-01-01T00:05:00Z","event":"FSDJump","StarSystem":"Transit","SystemAddress":1002,"StarPos":[1,1,1],"JumpDist":10.0}`)
+	if _, clearModeError := testApp.db.Exec(`UPDATE expeditions SET active_mode_id = 0 WHERE id = ?`, targetExpeditionID); clearModeError != nil {
+		testingContext.Fatalf("clear expedition active_mode_id: %v", clearModeError)
+	}
+	testApp.backgroundWg.Wait()
+	_ = eventsRecorder.TakeDataChanges()
+
+	modeFilterFor := func(modeID int64) stats.Filter {
+		return stats.Filter{Enabled: true, Modes: []stats.ModeSelection{{ModeID: modeID, Travel: true, Discovery: true}}}
+	}
+	if preRestoreStats, preRestoreError := testApp.GetSidebarStats(targetExpeditionID, modeFilterFor(survivingModeID), false); preRestoreError != nil || preRestoreStats.Live.Jumps != 1 {
+		testingContext.Fatalf("expected 1 jump under surviving fallback mode before restore, got %+v err=%v", preRestoreStats.Live, preRestoreError)
+	}
+
 	if restoreError := testApp.RestoreDefaultModes(); restoreError != nil {
 		testingContext.Fatalf("RestoreDefaultModes: %v", restoreError)
 	}
 	restoreChanges := eventsRecorder.TakeDataChanges()
-	if len(restoreChanges) != 1 || !slices.Contains(restoreChanges[0].Domains, "modes") || !slices.Contains(restoreChanges[0].Domains, "plan") || slices.Contains(restoreChanges[0].Domains, "stats") {
-		testingContext.Fatalf("expected RestoreDefaultModes to emit modes and plan without stats, got %+v", restoreChanges)
+	if len(restoreChanges) != 1 || !slices.Contains(restoreChanges[0].Domains, "modes") ||
+		!slices.Contains(restoreChanges[0].Domains, "plan") || !slices.Contains(restoreChanges[0].Domains, "stats") {
+		testingContext.Fatalf("expected RestoreDefaultModes to emit modes, plan, and stats domains, got %+v", restoreChanges)
 	}
 	restoredState, restoredStateErr := testApp.GetModesState()
-	if restoredStateErr != nil || len(restoredState.Modes) != 4 {
-		testingContext.Fatalf("expected 4 modes after RestoreDefaultModes, got %+v err=%v", restoredState, restoredStateErr)
+	if restoredStateErr != nil || len(restoredState.Modes) != 4 || restoredState.DefaultModeID == survivingModeID {
+		testingContext.Fatalf("expected 4 modes and restored Travel default after RestoreDefaultModes, got %+v err=%v", restoredState, restoredStateErr)
+	}
+	if postSurvivingStats, postSurvivingError := testApp.GetSidebarStats(targetExpeditionID, modeFilterFor(survivingModeID), false); postSurvivingError != nil || postSurvivingStats.Live.Jumps != 0 {
+		testingContext.Fatalf("expected 0 jumps under surviving mode after Travel fallback restore, got %+v err=%v", postSurvivingStats.Live, postSurvivingError)
+	}
+	if postTravelStats, postTravelError := testApp.GetSidebarStats(targetExpeditionID, modeFilterFor(restoredState.DefaultModeID), false); postTravelError != nil || postTravelStats.Live.Jumps != 1 {
+		testingContext.Fatalf("expected 1 jump under restored Travel fallback mode, got %+v err=%v", postTravelStats.Live, postTravelError)
 	}
 }

@@ -205,6 +205,7 @@ export default function App() {
           expeditionId={activeExpeditionId}
           modesList={plan?.modes ?? modesState?.modes ?? []}
           initialModeId={plan?.expedition?.activeModeId ?? 0}
+          defaultModeId={plan?.defaultModeId ?? modesState?.defaultModeId}
           commanders={settings?.commanders ?? []}
           initialCommanderProfileId={plan?.expedition?.commanderProfileId}
           onClose={() => setActiveModal(null)}

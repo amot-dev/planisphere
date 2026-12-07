@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"planisphere/internal/core/db"
@@ -236,23 +237,6 @@ func EffectiveStartFromRows(expeditionRecord Expedition, rows []RowView) (queryA
 	return "", "", false
 }
 
-func resolvePlanFallbackModeID(modeList []modes.Mode) int64 {
-	for _, modeItem := range modeList {
-		if strings.EqualFold(modeItem.Name, "Travel") {
-			return modeItem.ID
-		}
-	}
-	for _, modeItem := range modeList {
-		if modeItem.IsDefault {
-			return modeItem.ID
-		}
-	}
-	if len(modeList) > 0 {
-		return modeList[0].ID
-	}
-	return modes.UnassignedID
-}
-
 func resolveLegSpanModeID(rowView RowView, fallbackModeID int64) int64 {
 	if rowView.Row.LegModeID > 0 {
 		return rowView.Row.LegModeID
@@ -302,7 +286,11 @@ func collectActiveModeIDs(planView PlanView, fallbackModeID int64) map[int64]boo
 // order) that LoadModeLookup can resolve within the departed expedition window,
 // along with whether a single mode covers 100% of that window.
 func SelectActiveModes(planView PlanView) ([]modes.Mode, bool) {
-	fallbackModeID := resolvePlanFallbackModeID(planView.Modes)
+	fallbackModeID := planView.DefaultModeID
+	if fallbackModeID <= 0 || !slices.ContainsFunc(planView.Modes, func(modeItem modes.Mode) bool { return modeItem.ID == fallbackModeID }) {
+		fallbackMode, _ := modes.SelectFallback(planView.Modes, modes.UnassignedID)
+		fallbackModeID = fallbackMode.ID
+	}
 	candidateModeIDs := collectActiveModeIDs(planView, fallbackModeID)
 	candidateModes := make([]modes.Mode, 0, len(candidateModeIDs))
 	for _, modeItem := range planView.Modes {
