@@ -114,9 +114,19 @@ export function usePlanMutations({
 }: UsePlanMutationsOptions) {
   const [insertMenuAfterId, setInsertMenuAfterId] = useState<number | null>(null)
   const [confirmState, setConfirmState] = useState<PlannerConfirmState | null>(null)
+  const mountedRef = useRef(true)
   const latestPlanRef = useRef(plan)
   latestPlanRef.current = plan
+  const latestDbPathRef = useRef(dbPath)
+  latestDbPathRef.current = dbPath
   const pendingRowUpdatesRef = useRef<Set<Promise<boolean>>>(new Set())
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   useEffect(() => {
     pendingRowUpdatesRef.current.clear()
@@ -411,11 +421,26 @@ export function usePlanMutations({
 
   const handleLifecycleAction = useCallback(
     async (label: string, actionFunction: () => Promise<void>) => {
+      if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+        document.activeElement.blur()
+      }
+      if (pendingRowUpdatesRef.current.size > 0) {
+        const capturedExpeditionId = latestPlanRef.current?.expedition?.id
+        const capturedDbPath = latestDbPathRef.current
+        if (!(await flushPendingRowUpdates())) return
+        if (
+          !mountedRef.current ||
+          latestPlanRef.current?.expedition?.id !== capturedExpeditionId ||
+          latestDbPathRef.current !== capturedDbPath
+        ) {
+          return
+        }
+      }
       await runPlanMutation(label, 'Failed to update expedition lifecycle state', actionFunction, {
         rollbackOnError: true,
       })
     },
-    [runPlanMutation],
+    [flushPendingRowUpdates, runPlanMutation],
   )
 
   return {

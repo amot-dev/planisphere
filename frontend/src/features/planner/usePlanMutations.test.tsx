@@ -3,7 +3,7 @@ import { act, useState } from 'react'
 import { describe, expect, it, vi } from 'vitest'
 import { expedition } from '../../api/models'
 import { createDeferred, flushMicrotasks } from '../../test/async'
-import { makePlanView } from '../../test/fixtures'
+import { makeOriginRowView, makePlanView, makeRowView } from '../../test/fixtures'
 import { mountTestRoot, renderHook, setFormControlValue } from '../../test/render'
 import { installWailsAppMock } from '../../test/wailsMock'
 import { ExpeditionPlanner } from './ExpeditionPlanner'
@@ -210,10 +210,11 @@ describe('usePlanMutations overlapping busy coordination and Go permission guard
     }
   })
 
-  it('normalizes systemName whitespace and flushes focused inline drafts before ENGAGE, ROUTE, or EXPORT', async () => {
+  it('normalizes systemName whitespace and flushes focused inline drafts before ENGAGE, ROUTE, EXPORT, or COMPLETE', async () => {
     let pendingUpdateRow = createDeferred<void>()
     const { spies } = installWailsAppMock({
       UpdateRow: () => pendingUpdateRow.promise,
+      CompleteExpedition: async () => {},
       PrepareCarrierRoutePrompt: async (_expId: number, targetRowId: number) =>
         expedition.CarrierRoutePromptDefaults.createFrom({
           targetRowId,
@@ -238,20 +239,25 @@ describe('usePlanMutations overlapping busy coordination and Go permission guard
     })
 
     let latestRenderedPlan = initialPlanningPlan
+    let rollbackPlan = initialPlanningPlan
     let replaceHarnessPlan!: (nextPlan: expedition.PlanView) => void
+    let replaceHarnessDbPath!: (nextDbPath: string) => void
     const onOpenStartModal = vi.fn()
     const onOpenExportModal = vi.fn()
     const onRefreshPlan = vi.fn(() => {
-      replaceHarnessPlan(initialPlanningPlan)
+      replaceHarnessPlan(rollbackPlan)
     })
 
     function PlannerHarness() {
       const [currentPlan, setCurrentPlan] = useState(initialPlanningPlan)
+      const [currentDbPath, setCurrentDbPath] = useState('/tmp/plan-a.db')
       replaceHarnessPlan = setCurrentPlan
+      replaceHarnessDbPath = setCurrentDbPath
       latestRenderedPlan = currentPlan
       return (
         <ExpeditionPlanner
           plan={currentPlan}
+          dbPath={currentDbPath}
           exportEnabled={currentPlan.expedition.status !== 'planning'}
           onPlanOptimisticUpdate={setCurrentPlan}
           onOpenStartModal={onOpenStartModal}
@@ -411,6 +417,77 @@ describe('usePlanMutations overlapping busy coordination and Go permission guard
         await flushMicrotasks()
       })
       expect(onOpenExportModal).toHaveBeenCalledTimes(1)
+
+      // Clicking COMPLETE directly from a focused inline input flushes UpdateRow before CompleteExpedition and guards scope switches.
+      const buildCompletablePlan = (expeditionId: number) =>
+        makePlanView({
+          expedition: { id: expeditionId, name: 'Complete Flush Test', status: 'active' },
+          visitedWaypointCount: 2,
+          rows: [
+            makeOriginRowView({ row: { id: 301, expeditionId } }),
+            makeRowView({ number: 2, visitState: 'visited', row: { id: 302, expeditionId, systemName: 'Rohini' } }),
+            makeRowView({ number: 3, visitState: 'future', row: { id: 303, expeditionId, systemName: '' } }),
+          ],
+        })
+      const triggerCompleteFromDraft = (draftSystemName: string) => {
+        pendingUpdateRow = createDeferred<void>()
+        const trailingInput = mounted.container.querySelector('input[placeholder="Star System"]') as HTMLInputElement
+        act(() => {
+          trailingInput.focus()
+          setFormControlValue(trailingInput, draftSystemName)
+        })
+        act(() => {
+          mounted.findButtonByText('COMPLETE').click()
+        })
+      }
+
+      act(() => {
+        rollbackPlan = buildCompletablePlan(11)
+        replaceHarnessPlan(rollbackPlan)
+      })
+      triggerCompleteFromDraft('  Colonia  ')
+      expect(spies.UpdateRow).toHaveBeenLastCalledWith(expect.objectContaining({ id: 303, systemName: 'Colonia' }))
+      expect(spies.CompleteExpedition).not.toHaveBeenCalled()
+      await act(async () => {
+        pendingUpdateRow.reject(new Error('sqlite busy'))
+        await flushMicrotasks()
+      })
+      expect(spies.CompleteExpedition).not.toHaveBeenCalled()
+      expect(latestRenderedPlan.rows[2].row.systemName).toBe('')
+
+      triggerCompleteFromDraft('  Beagle Point  ')
+      expect(spies.UpdateRow).toHaveBeenLastCalledWith(expect.objectContaining({ id: 303, systemName: 'Beagle Point' }))
+      expect(spies.CompleteExpedition).not.toHaveBeenCalled()
+      await act(async () => {
+        pendingUpdateRow.resolve()
+        await flushMicrotasks()
+      })
+      expect(spies.CompleteExpedition).toHaveBeenCalledTimes(1)
+      expect(spies.CompleteExpedition).toHaveBeenCalledWith(11)
+
+      spies.CompleteExpedition.mockClear()
+      triggerCompleteFromDraft('  Semotus Beacon  ')
+      expect(spies.UpdateRow).toHaveBeenLastCalledWith(expect.objectContaining({ id: 303, systemName: 'Semotus Beacon' }))
+      act(() => {
+        rollbackPlan = buildCompletablePlan(12)
+        replaceHarnessPlan(rollbackPlan)
+      })
+      await act(async () => {
+        pendingUpdateRow.resolve()
+        await flushMicrotasks()
+      })
+      expect(spies.CompleteExpedition).not.toHaveBeenCalled()
+
+      triggerCompleteFromDraft('  Oevasy SG-Y d0  ')
+      expect(spies.UpdateRow).toHaveBeenLastCalledWith(expect.objectContaining({ id: 303, systemName: 'Oevasy SG-Y d0' }))
+      act(() => {
+        replaceHarnessDbPath('/tmp/plan-b.db')
+      })
+      await act(async () => {
+        pendingUpdateRow.resolve()
+        await flushMicrotasks()
+      })
+      expect(spies.CompleteExpedition).not.toHaveBeenCalled()
     } finally {
       errorSpy.mockRestore()
     }
