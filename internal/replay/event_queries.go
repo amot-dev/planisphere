@@ -193,14 +193,14 @@ func loadEventsWithPredicate(
 	}
 
 	initialCapacity := 256
-	// Unary +event prevents SQLite from union-scanning idx_journal_events_event_ts
-	// across broad unbounded event sets and sorting in a temporary B-tree.
-	eventColumn := "event"
 	if afterTimestamp == "" {
 		initialCapacity = 1024
-		if bits.OnesCount64(uint64(eventSet)) >= 6 {
-			eventColumn = "+event"
-		}
+	}
+	// Unary +event prevents SQLite from union-scanning idx_journal_events_event_ts
+	// across bounded and unbounded high-cardinality event sets and sorting in a temporary B-tree.
+	eventColumn := "event"
+	if bits.OnesCount64(uint64(eventSet)) >= 6 {
+		eventColumn = "+event"
 	}
 
 	query := selectJournalRowColumnsSQL + `

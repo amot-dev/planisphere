@@ -2,11 +2,14 @@ package replay_test
 
 import (
 	"bytes"
+	"database/sql"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"planisphere/internal/core/db"
 	"planisphere/internal/reference"
 	"planisphere/internal/replay"
 	"planisphere/internal/replay/realization"
@@ -199,5 +202,100 @@ func TestLoadEventsRawJSONSlabIsolationAndReplayParity(testingContext *testing.T
 	realizationBreakdown, realizationError := engine.ComputeRealization(stats.Range{}, nil)
 	if realizationError != nil || realizationBreakdown.TotalRealized != 800000+95054000 || realizationBreakdown.PendingValue != 0 {
 		testingContext.Fatalf("ComputeRealization mismatch: breakdown=%+v err=%v", realizationBreakdown, realizationError)
+	}
+}
+
+type recordingQueryer struct {
+	db.Queryer
+	lastQuery string
+	lastArgs  []any
+}
+
+func (recorder *recordingQueryer) Query(query string, args ...any) (*sql.Rows, error) {
+	recorder.lastQuery = query
+	recorder.lastArgs = args
+	return recorder.Queryer.Query(query, args...)
+}
+
+func explainQueryPlanDetails(testingContext *testing.T, databaseConnection *sql.DB, query string, args ...any) string {
+	testingContext.Helper()
+	planRows, planError := databaseConnection.Query("EXPLAIN QUERY PLAN "+query, args...)
+	if planError != nil {
+		testingContext.Fatalf("explain query plan: %v", planError)
+	}
+	defer planRows.Close()
+
+	var planDetails []string
+	for planRows.Next() {
+		var selectID, order, from int
+		var detail string
+		if scanError := planRows.Scan(&selectID, &order, &from, &detail); scanError != nil {
+			testingContext.Fatalf("scan query plan row: %v", scanError)
+		}
+		planDetails = append(planDetails, detail)
+	}
+	if iterationError := planRows.Err(); iterationError != nil {
+		testingContext.Fatalf("iterate query plan rows: %v", iterationError)
+	}
+	return strings.Join(planDetails, " | ")
+}
+
+func TestLoadEventsBoundedHighCardinalityUsesTimestampIndexWithoutTempBTree(testingContext *testing.T) {
+	databaseConnection := dbtest.OpenMemory(testingContext)
+
+	lines := []string{
+		`{"timestamp":"2026-03-01T00:00:00Z","event":"LoadGame","Commander":"CmdrBounded","FID":"F900","Ship":"Mandalay","Odyssey":true}`,
+		`{"timestamp":"2026-03-01T00:01:00Z","event":"Location","StarSystem":"WindowStart","SystemAddress":9001,"StarPos":[0,0,0]}`,
+		`{"timestamp":"2026-03-01T00:02:00Z","event":"FSDJump","StarSystem":"WindowMid","SystemAddress":9002,"StarPos":[10,20,30],"JumpDist":37.4}`,
+		`{"timestamp":"2026-03-01T00:02:00Z","event":"Scan","ScanType":"AutoScan","StarSystem":"WindowMid","SystemAddress":9002,"BodyID":1,"BodyName":"WindowMid A","StarType":"G","StellarMass":1.0}`,
+		`{"timestamp":"2026-03-01T00:03:00Z","event":"ScanOrganic","ScanType":"Analyse","Genus":"Stratum","Species":"$Codex_Ent_Stratum_07_Name;","SystemAddress":9002,"Body":2}`,
+		`{"timestamp":"2026-03-01T00:04:00Z","event":"CarrierJump","StarSystem":"WindowEnd","SystemAddress":9003,"StarPos":[40,50,60]}`,
+		`{"timestamp":"2026-03-01T00:05:00Z","event":"Scan","ScanType":"Detailed","StarSystem":"WindowEnd","SystemAddress":9003,"BodyID":2,"BodyName":"WindowEnd 2","PlanetClass":"Rocky body","MassEM":0.3}`,
+		`{"timestamp":"2026-03-01T00:50:00Z","event":"SAAScanComplete","SystemAddress":9003,"BodyID":2,"BodyName":"WindowEnd 2","ProbesUsed":3,"EfficiencyTarget":4}`,
+		`{"timestamp":"2026-03-01T01:00:01Z","event":"FSDJump","StarSystem":"AfterWindow","SystemAddress":9004,"StarPos":[70,80,90],"JumpDist":52.0}`,
+	}
+	journaltest.IngestLines(testingContext, databaseConnection, lines...)
+
+	commanders, listError := replay.ListCommanders(databaseConnection)
+	if listError != nil || len(commanders) != 1 {
+		testingContext.Fatalf("expected 1 resolved commander profile, got %d err=%v", len(commanders), listError)
+	}
+	explicitScope := replay.NewProfileScope([]int64{commanders[0].ID})
+	if !strings.Contains(explicitScope.SQLPredicate(""), "+profile_id IN (") {
+		testingContext.Fatalf("expected explicit ProfileScope predicate to use +profile_id IN (...), got %q", explicitScope.SQLPredicate(""))
+	}
+
+	afterTimestamp := "2026-03-01T00:01:00Z"
+	untilTimestamp := "2026-03-01T00:50:00Z"
+	recorder := &recordingQueryer{Queryer: databaseConnection}
+	scopedRows, scopedError := replay.LoadEventsScoped(recorder, afterTimestamp, untilTimestamp, stats.CartographicsReplayEvents, explicitScope)
+	if scopedError != nil {
+		testingContext.Fatalf("LoadEventsScoped: %v", scopedError)
+	}
+	scopedPlan := explainQueryPlanDetails(testingContext, databaseConnection, recorder.lastQuery, recorder.lastArgs...)
+	if !strings.Contains(scopedPlan, "SEARCH journal_events USING INDEX idx_journal_events_ts") {
+		testingContext.Fatalf("expected bounded scoped 6-event scan to use idx_journal_events_ts, got: %s", scopedPlan)
+	}
+	if strings.Contains(scopedPlan, "USE TEMP B-TREE FOR ORDER BY") {
+		testingContext.Fatalf("bounded scoped 6-event scan must not sort with temporary B-tree, got: %s", scopedPlan)
+	}
+
+	allProfileRows, allProfilesError := replay.LoadEventsAllProfiles(recorder, afterTimestamp, untilTimestamp, stats.CartographicsReplayEvents)
+	if allProfilesError != nil {
+		testingContext.Fatalf("LoadEventsAllProfiles: %v", allProfilesError)
+	}
+	allProfilesPlan := explainQueryPlanDetails(testingContext, databaseConnection, recorder.lastQuery, recorder.lastArgs...)
+	if !strings.Contains(allProfilesPlan, "SEARCH journal_events USING INDEX idx_journal_events_ts") || strings.Contains(allProfilesPlan, "USE TEMP B-TREE FOR ORDER BY") {
+		testingContext.Fatalf("expected bounded all-profiles 6-event scan to use idx_journal_events_ts without temporary B-tree, got: %s", allProfilesPlan)
+	}
+
+	if len(scopedRows) != 5 {
+		testingContext.Fatalf("expected 5 bounded cartographics rows, got %d", len(scopedRows))
+	}
+	if scopedRows[0].Type != journal.EventFSDJump || scopedRows[1].Type != journal.EventScan || scopedRows[len(scopedRows)-1].Type != journal.EventSAAScanComplete {
+		testingContext.Fatalf("unexpected chronological boundary rows: first=%v second=%v last=%v", scopedRows[0].Type, scopedRows[1].Type, scopedRows[len(scopedRows)-1].Type)
+	}
+	if !reflect.DeepEqual(scopedRows, allProfileRows) {
+		testingContext.Fatalf("LoadEventsScoped and LoadEventsAllProfiles row mismatch: scoped=%d all=%d", len(scopedRows), len(allProfileRows))
 	}
 }
