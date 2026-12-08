@@ -3,72 +3,78 @@ package expedition
 import (
 	"database/sql"
 
+	"planisphere/internal/projections"
 	"planisphere/internal/replay"
 	replaystats "planisphere/internal/replay/stats"
 )
 
-func extractPlanWaypointState(planRows []RowView) ([]Row, *Row, int64) {
+func extractPlanRows(planRows []RowView) []Row {
 	rows := make([]Row, len(planRows))
-	var nextWaypointID int64
 	for index := range planRows {
 		rows[index] = planRows[index].Row
-		if rows[index].IsWaypoint() && rows[index].VisitedAt == "" && nextWaypointID == 0 {
+	}
+	return rows
+}
+
+func resolveRowWaypointState(rows []Row) (*Row, int64) {
+	var nextWaypointID int64
+	for index := range rows {
+		if rows[index].IsWaypoint() && rows[index].VisitedAt == "" {
 			nextWaypointID = rows[index].ID
+			break
 		}
 	}
 	latestVisitedRow, _ := latestVisitedWaypoint(rows)
-	return rows, latestVisitedRow, nextWaypointID
+	return latestVisitedRow, nextWaypointID
 }
 
-func computeJumpedLegSpan(rowDetails []WaypointDetails, legRanges []replaystats.Range) (string, string, bool) {
-	hasJumpedLeg := false
-	hasOpenEndedLeg := false
-	earliestLegAfter := ""
-	latestLegUntil := ""
-	for index := range rowDetails {
-		if rowDetails[index].Metrics.Jumps <= 0 {
-			continue
-		}
+func computeIndexedLegRangeSpan(legRanges []replaystats.Range, indices []int) (string, string) {
+	earliestAfter := legRanges[indices[0]].After
+	latestUntil := ""
+	hasOpenEnd := false
+	for _, index := range indices {
 		legRange := legRanges[index]
-		if !hasJumpedLeg || legRange.After < earliestLegAfter {
-			earliestLegAfter = legRange.After
+		if legRange.After < earliestAfter {
+			earliestAfter = legRange.After
 		}
 		if legRange.Until == "" {
-			hasOpenEndedLeg = true
-		} else if !hasOpenEndedLeg && (!hasJumpedLeg || legRange.Until > latestLegUntil) {
-			latestLegUntil = legRange.Until
+			hasOpenEnd = true
+		} else if !hasOpenEnd && (latestUntil == "" || legRange.Until > latestUntil) {
+			latestUntil = legRange.Until
 		}
-		hasJumpedLeg = true
 	}
-	if hasOpenEndedLeg {
-		latestLegUntil = ""
+	if hasOpenEnd {
+		latestUntil = ""
 	}
-	return earliestLegAfter, latestLegUntil, hasJumpedLeg
+	return earliestAfter, latestUntil
 }
 
-func partitionBatchLegTimelines(fullTimeline []replay.ShipSwitch, rowDetails []WaypointDetails, legRanges []replaystats.Range) ([][]replay.ShipSwitch, []bool, bool) {
+func resolveBatchLegTimelines(expeditionProjections *Projections, rowDetails []WaypointDetails, legRanges []replaystats.Range, scope replay.ProfileScope) ([][]replay.ShipSwitch, error) {
 	legTimelines := make([][]replay.ShipSwitch, len(rowDetails))
-	needsJumpTimestamps := make([]bool, len(rowDetails))
-	anyNeedsJumpTimestamps := false
+	uncachedIndices := make([]int, 0, len(rowDetails))
 	for index := range rowDetails {
 		if rowDetails[index].Metrics.Jumps <= 0 {
 			continue
 		}
 		legRange := legRanges[index]
-		legTimeline := sliceShipTimelineForLeg(fullTimeline, legRange.After, legRange.Until)
-		distinctHulls, singleLeadingHull := distinctTimelineHulls(legTimeline)
-		if len(distinctHulls) == 0 {
+		if warmTimeline, warm := expeditionProjections.ShipHistory.PeekScoped(legRange.After, legRange.Until, scope); warm {
+			legTimelines[index] = warmTimeline
 			continue
 		}
-		if singleLeadingHull && legTimeline[0].Timestamp <= legRange.After {
-			rowDetails[index].ShipsUsed = distinctHulls
-			continue
-		}
-		legTimelines[index] = legTimeline
-		needsJumpTimestamps[index] = true
-		anyNeedsJumpTimestamps = true
+		uncachedIndices = append(uncachedIndices, index)
 	}
-	return legTimelines, needsJumpTimestamps, anyNeedsJumpTimestamps
+	if len(uncachedIndices) == 0 {
+		return legTimelines, nil
+	}
+	uncachedEarliestAfter, uncachedLatestUntil := computeIndexedLegRangeSpan(legRanges, uncachedIndices)
+	sharedTimeline, timelineError := expeditionProjections.ShipHistory.TimelineScoped(uncachedEarliestAfter, uncachedLatestUntil, scope)
+	if timelineError != nil {
+		return nil, timelineError
+	}
+	for _, index := range uncachedIndices {
+		legTimelines[index] = sliceShipTimelineForLeg(sharedTimeline, legRanges[index].After, legRanges[index].Until)
+	}
+	return legTimelines, nil
 }
 
 func populateBatchLegShipsUsed(
@@ -78,32 +84,77 @@ func populateBatchLegShipsUsed(
 	legRanges []replaystats.Range,
 	scope replay.ProfileScope,
 ) error {
-	earliestLegAfter, latestLegUntil, hasJumpedLeg := computeJumpedLegSpan(rowDetails, legRanges)
-	if !hasJumpedLeg {
-		return nil
-	}
-	fullTimeline, timelineError := expeditionProjections.ShipHistory.TimelineScoped(earliestLegAfter, latestLegUntil, scope)
+	legTimelines, timelineError := resolveBatchLegTimelines(expeditionProjections, rowDetails, legRanges, scope)
 	if timelineError != nil {
 		return timelineError
 	}
-	legTimelines, needsJumpTimestamps, anyNeedsJumpTimestamps := partitionBatchLegTimelines(fullTimeline, rowDetails, legRanges)
-	if !anyNeedsJumpTimestamps {
+	var jumpTimestampIndices []int
+	for index := range rowDetails {
+		if rowDetails[index].Metrics.Jumps <= 0 {
+			continue
+		}
+		legTimeline := legTimelines[index]
+		distinctHulls, singleLeadingHull := distinctTimelineHulls(legTimeline)
+		if len(distinctHulls) == 0 {
+			continue
+		}
+		if singleLeadingHull && legTimeline[0].Timestamp <= legRanges[index].After {
+			rowDetails[index].ShipsUsed = distinctHulls
+			continue
+		}
+		jumpTimestampIndices = append(jumpTimestampIndices, index)
+	}
+	if len(jumpTimestampIndices) == 0 {
 		return nil
 	}
-	recoveredJumps, recoverError := expeditionProjections.RecoveredJumps.InRangeScoped(earliestLegAfter, latestLegUntil, scope)
+	jumpEarliestAfter, jumpLatestUntil := computeIndexedLegRangeSpan(legRanges, jumpTimestampIndices)
+	recoveredJumps, recoverError := expeditionProjections.RecoveredJumps.InRangeScoped(jumpEarliestAfter, jumpLatestUntil, scope)
 	if recoverError != nil {
 		return recoverError
 	}
-	sharedJumpTimestamps, jumpError := replay.QueryJumpTimestampsScoped(dbConn, earliestLegAfter, latestLegUntil, recoveredJumps, scope)
+	sharedJumpTimestamps, jumpError := replay.QueryJumpTimestampsScoped(dbConn, jumpEarliestAfter, jumpLatestUntil, recoveredJumps, scope)
 	if jumpError != nil {
 		return jumpError
 	}
-	for index := range rowDetails {
-		if needsJumpTimestamps[index] {
-			rowDetails[index].ShipsUsed = extractTransitionHullNames(legTimelines[index], sharedJumpTimestamps, legRanges[index].After, legRanges[index].Until)
-		}
+	for _, index := range jumpTimestampIndices {
+		rowDetails[index].ShipsUsed = extractTransitionHullNames(
+			legTimelines[index], sharedJumpTimestamps, legRanges[index].After, legRanges[index].Until,
+		)
 	}
 	return nil
+}
+
+func allLegPlaySessionsWarm(playSessions *projections.PlaySessions, rowDetails []WaypointDetails, scope replay.ProfileScope) bool {
+	for index := range rowDetails {
+		if _, warm := playSessions.PeekScoped(rowDetails[index].From, rowDetails[index].To, scope); !warm {
+			return false
+		}
+	}
+	return true
+}
+
+func preloadUnifiedOriginAndLegSessions(
+	playSessions *projections.PlaySessions,
+	firstTimestamp, originTo string,
+	baselineScope, expeditionScope replay.ProfileScope,
+	rowDetails []WaypointDetails,
+) ([]replay.PlaySession, bool, error) {
+	if playSessions == nil || originTo == "" || len(rowDetails) == 0 ||
+		baselineScope.CacheKeySuffix() != expeditionScope.CacheKeySuffix() {
+		return nil, false, nil
+	}
+	if _, latestTo := computeBatchPlaySpan(rowDetails, nil); latestTo != "" {
+		unifiedTo := max(originTo, latestTo)
+		if cachedUnified, warm := playSessions.PeekScoped("", unifiedTo, expeditionScope); warm {
+			return cachedUnified, true, nil
+		}
+		_, originWarm := playSessions.PeekScoped(firstTimestamp, originTo, baselineScope)
+		if !originWarm && !allLegPlaySessionsWarm(playSessions, rowDetails, expeditionScope) {
+			sessions, sessionError := playSessions.SessionsScoped("", unifiedTo, expeditionScope)
+			return sessions, sessionError == nil, sessionError
+		}
+	}
+	return nil, false, nil
 }
 
 func buildOriginBaselineDetails(
@@ -118,28 +169,16 @@ func buildOriginBaselineDetails(
 		return nil, nil, false, nil
 	}
 	baselineScope := resolveOriginBaselineScope(dbConn, expeditionRecord)
-	originTo := originRow.DepartedAt
-	var preloadedSessions []replay.PlaySession
-	hasPreloadedSessions := false
-	if expeditionProjections.PlaySessions != nil &&
-		originTo != "" &&
-		len(rowDetails) > 0 &&
-		baselineScope.CacheKeySuffix() == expeditionScope.CacheKeySuffix() {
-		_, latestTo := computeBatchPlaySpan(rowDetails)
-		unifiedTo := ""
-		if latestTo != "" {
-			unifiedTo = max(originTo, latestTo)
-		}
-		var sessionError error
-		preloadedSessions, sessionError = expeditionProjections.PlaySessions.SessionsScoped("", unifiedTo, expeditionScope)
-		if sessionError != nil {
-			return nil, nil, false, sessionError
-		}
-		hasPreloadedSessions = true
+	firstTimestamp := replay.FirstEventTimestampScoped(dbConn, baselineScope)
+	preloadedSessions, hasPreloadedSessions, preloadError := preloadUnifiedOriginAndLegSessions(
+		expeditionProjections.PlaySessions, firstTimestamp, originRow.DepartedAt, baselineScope, expeditionScope, rowDetails,
+	)
+	if preloadError != nil {
+		return nil, nil, false, preloadError
 	}
 	originDetails := WaypointDetails{RowID: originRow.ID, Number: 1, ShipsUsed: []string{}}
 	if originError := populateOriginWaypointDetails(
-		dbConn, baselineScope, *originRow, &originDetails, expeditionProjections, preloadedSessions, hasPreloadedSessions,
+		firstTimestamp, baselineScope, *originRow, &originDetails, expeditionProjections, preloadedSessions, hasPreloadedSessions,
 	); originError != nil {
 		return nil, nil, false, originError
 	}
@@ -171,19 +210,20 @@ func populateBatchWindowTelemetry(
 	return nil
 }
 
-// DetailsBatch computes the origin baseline (when Waypoint #1 is visited) and
-// ordered leg details (visited non-origin waypoints plus any eligible active
-// current leg) directly from planView without re-querying expedition or row
-// tables, batching time-range telemetry, ship timeline, jump timestamp, and
-// play-session lookups across all legs.
-func DetailsBatch(dbConn *sql.DB, planView PlanView, expeditionProjections *Projections) (*WaypointDetails, []WaypointDetails, error) {
-	if validationError := validateDetailsProjections(expeditionProjections); validationError != nil {
-		return nil, nil, validationError
-	}
-	expScope := planView.Expedition.ProfileScope()
-	rows, latestVisitedRow, nextWaypointID := extractPlanWaypointState(planView.Rows)
+func computeSelectedWaypointDetails(
+	dbConn *sql.DB,
+	expeditionRecord Expedition,
+	rows []Row,
+	requestedIDSet map[int64]bool,
+	expeditionProjections *Projections,
+) (*WaypointDetails, []WaypointDetails, error) {
+	expScope := expeditionRecord.ProfileScope()
+	latestVisitedRow, nextWaypointID := resolveRowWaypointState(rows)
 	precedingByRowID := indexPrecedingVisitedWaypoints(rows)
 	legCapacity := max(len(rows)-1, 0)
+	if requestedIDSet != nil {
+		legCapacity = min(legCapacity, len(requestedIDSet))
+	}
 	rowDetails := make([]WaypointDetails, 0, legCapacity)
 	legRanges := make([]replaystats.Range, 0, legCapacity)
 	var originRow *Row
@@ -195,7 +235,10 @@ func DetailsBatch(dbConn *sql.DB, planView PlanView, expeditionProjections *Proj
 			continue
 		}
 		waypointNumber++
-		if !isWaypointDetailsEligible(planView.Expedition, targetRow, latestVisitedRow, nextWaypointID) {
+		if requestedIDSet != nil && !requestedIDSet[targetRow.ID] {
+			continue
+		}
+		if !isWaypointDetailsEligible(expeditionRecord, targetRow, latestVisitedRow, nextWaypointID) {
 			continue
 		}
 		if waypointNumber == 1 {
@@ -207,7 +250,7 @@ func DetailsBatch(dbConn *sql.DB, planView PlanView, expeditionProjections *Proj
 			precedingRow = precedingByRowID[targetRow.ID]
 		}
 		waypointDetails := WaypointDetails{RowID: targetRow.ID, Number: waypointNumber, ShipsUsed: []string{}}
-		legRange := populateLegWindowBounds(planView.Expedition, targetRow, precedingRow, &waypointDetails)
+		legRange := populateLegWindowBounds(expeditionRecord, targetRow, precedingRow, &waypointDetails)
 		rowDetails = append(rowDetails, waypointDetails)
 		legRanges = append(legRanges, legRange)
 	}
@@ -215,7 +258,7 @@ func DetailsBatch(dbConn *sql.DB, planView PlanView, expeditionProjections *Proj
 		return nil, nil, telemetryError
 	}
 	originBaseline, preloadedSessions, hasPreloadedSessions, originError := buildOriginBaselineDetails(
-		dbConn, planView.Expedition, originRow, rowDetails, expScope, expeditionProjections,
+		dbConn, expeditionRecord, originRow, rowDetails, expScope, expeditionProjections,
 	)
 	if originError != nil {
 		return nil, nil, originError
@@ -233,27 +276,84 @@ func DetailsBatch(dbConn *sql.DB, planView PlanView, expeditionProjections *Proj
 	return originBaseline, rowDetails, nil
 }
 
-func computeBatchPlaySpan(rowDetails []WaypointDetails) (string, string) {
-	earliestFrom := ""
-	latestTo := ""
-	hasOpenEnd := false
-	hasUnboundedStart := false
-	for index := range rowDetails {
-		legFrom := rowDetails[index].From
-		if legFrom == "" {
-			hasUnboundedStart = true
-		} else if !hasUnboundedStart && (earliestFrom == "" || legFrom < earliestFrom) {
-			earliestFrom = legFrom
-		}
-		legTo := rowDetails[index].To
-		if legTo == "" {
-			hasOpenEnd = true
-		} else if !hasOpenEnd && (latestTo == "" || legTo > latestTo) {
-			latestTo = legTo
+// DetailsBatch computes the origin baseline (when Waypoint #1 is visited) and
+// ordered leg details (visited non-origin waypoints plus any eligible active
+// current leg) directly from planView without re-querying expedition or row
+// tables, batching time-range telemetry, ship timeline, jump timestamp, and
+// play-session lookups across all legs.
+func DetailsBatch(dbConn *sql.DB, planView PlanView, expeditionProjections *Projections) (*WaypointDetails, []WaypointDetails, error) {
+	if validationError := validateDetailsProjections(expeditionProjections); validationError != nil {
+		return nil, nil, validationError
+	}
+	return computeSelectedWaypointDetails(dbConn, planView.Expedition, extractPlanRows(planView.Rows), nil, expeditionProjections)
+}
+
+// DetailsForRows computes drawer payloads for the unique eligible waypoint
+// rowIDs belonging to expeditionID, loading the expedition and row table once
+// and batching telemetry, ship timeline, jump timestamp, and play-session queries.
+func DetailsForRows(dbConn *sql.DB, expeditionID int64, rowIDs []int64, expeditionProjections *Projections) ([]WaypointDetails, error) {
+	if validationError := validateDetailsProjections(expeditionProjections); validationError != nil {
+		return nil, validationError
+	}
+	if len(rowIDs) == 0 {
+		return []WaypointDetails{}, nil
+	}
+	expeditionRecord, expError := Get(dbConn, expeditionID)
+	if expError != nil {
+		return nil, expError
+	}
+	rows, listError := ListRows(dbConn, expeditionID)
+	if listError != nil {
+		return nil, listError
+	}
+	requestedIDSet := make(map[int64]bool, len(rowIDs))
+	for _, rowID := range rowIDs {
+		requestedIDSet[rowID] = true
+	}
+	originBaseline, legDetails, batchError := computeSelectedWaypointDetails(
+		dbConn, expeditionRecord, rows, requestedIDSet, expeditionProjections,
+	)
+	if batchError != nil {
+		return nil, batchError
+	}
+	detailsByRowID := make(map[int64]WaypointDetails, len(legDetails)+1)
+	if originBaseline != nil {
+		detailsByRowID[originBaseline.RowID] = *originBaseline
+	}
+	for _, detail := range legDetails {
+		detailsByRowID[detail.RowID] = detail
+	}
+	results := make([]WaypointDetails, 0, len(detailsByRowID))
+	for _, rowID := range rowIDs {
+		if detail, exists := detailsByRowID[rowID]; exists {
+			results = append(results, detail)
+			delete(detailsByRowID, rowID)
 		}
 	}
-	if hasUnboundedStart {
-		earliestFrom = ""
+	return results, nil
+}
+
+func computeBatchPlaySpan(rowDetails []WaypointDetails, indices []int) (string, string) {
+	earliestFrom, latestTo := "", ""
+	hasStart, hasOpenEnd := false, false
+	visitLeg := func(leg WaypointDetails) {
+		if !hasStart || leg.From < earliestFrom {
+			earliestFrom, hasStart = leg.From, true
+		}
+		if leg.To == "" {
+			hasOpenEnd = true
+		} else if !hasOpenEnd && (latestTo == "" || leg.To > latestTo) {
+			latestTo = leg.To
+		}
+	}
+	if indices == nil {
+		for index := range rowDetails {
+			visitLeg(rowDetails[index])
+		}
+	} else {
+		for _, index := range indices {
+			visitLeg(rowDetails[index])
+		}
 	}
 	if hasOpenEnd {
 		latestTo = ""
@@ -271,16 +371,29 @@ func populateBatchLegPlayDurations(
 	if expeditionProjections.PlaySessions == nil || len(rowDetails) == 0 {
 		return nil
 	}
-	sharedSessions := preloadedSessions
-	if !hasPreloadedSessions {
-		earliestFrom, latestTo := computeBatchPlaySpan(rowDetails)
-		var sessionError error
-		sharedSessions, sessionError = expeditionProjections.PlaySessions.SessionsScoped(earliestFrom, latestTo, scope)
-		if sessionError != nil {
-			return sessionError
+	if hasPreloadedSessions {
+		for index := range rowDetails {
+			applyLegPlayDurations(&rowDetails[index], preloadedSessions)
 		}
+		return nil
 	}
+	uncachedIndices := make([]int, 0, len(rowDetails))
 	for index := range rowDetails {
+		if warmSessions, warm := expeditionProjections.PlaySessions.PeekScoped(rowDetails[index].From, rowDetails[index].To, scope); warm {
+			applyLegPlayDurations(&rowDetails[index], warmSessions)
+			continue
+		}
+		uncachedIndices = append(uncachedIndices, index)
+	}
+	if len(uncachedIndices) == 0 {
+		return nil
+	}
+	earliestFrom, latestTo := computeBatchPlaySpan(rowDetails, uncachedIndices)
+	sharedSessions, sessionError := expeditionProjections.PlaySessions.SessionsScoped(earliestFrom, latestTo, scope)
+	if sessionError != nil {
+		return sessionError
+	}
+	for _, index := range uncachedIndices {
 		applyLegPlayDurations(&rowDetails[index], sharedSessions)
 	}
 	return nil

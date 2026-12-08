@@ -107,6 +107,14 @@ func (cache *KeyedCache[K, V]) Generation() uint64 {
 	return cache.generation
 }
 
+// Peek returns the cached value for key and true when present without invoking a loader.
+func (cache *KeyedCache[K, V]) Peek(key K) (V, bool) {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	cachedValue, exists := cache.entries[key]
+	return cachedValue, exists
+}
+
 // GetOrLoad returns the cached value for key or computes it via loadFn outside the mutex.
 func (cache *KeyedCache[K, V]) GetOrLoad(key K, loadFn func() (V, error)) (V, error) {
 	cache.mu.Lock()

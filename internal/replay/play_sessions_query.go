@@ -169,6 +169,17 @@ func resolveSessionSeedStart(queryer db.Queryer, startTimestamp string, scope Pr
 	return earliestSeed, rows.Err()
 }
 
+// LoadIngestedJournalMeta queries ingested_journals once, pre-resolves each
+// file's observed end timestamp, links multi-part rollover successors, and
+// returns an immutable snapshot reusable across concurrent play-session queries.
+func LoadIngestedJournalMeta(queryer db.Queryer) (*IngestedJournalMeta, error) {
+	metaByName, loadError := loadIngestedJournalMeta(queryer)
+	if loadError != nil {
+		return nil, loadError
+	}
+	return &IngestedJournalMeta{byName: metaByName}, nil
+}
+
 func loadIngestedJournalMeta(queryer db.Queryer) (map[string]journalFileMeta, error) {
 	rows, queryError := queryer.Query(`SELECT file_name, COALESCE(part, 1), COALESCE(continued_part, 0),
 		COALESCE(first_timestamp, ''), COALESCE(last_timestamp, ''),
@@ -190,12 +201,14 @@ func loadIngestedJournalMeta(queryer db.Queryer) (map[string]journalFileMeta, er
 		prefix, parsedPart, _ := db.ParseJournalFilenamePart(fileName)
 		normalizedPart := max(part, parsedPart, 1)
 		utcStart := cmp.Or(firstTimestamp, lastTimestamp)
+		observedEnd, _ := parseOptionalTime(lastTimestamp)
 		metaByName[fileName] = journalFileMeta{
 			firstTimestamp: utcStart,
 			lastTimestamp:  lastTimestamp,
 			prefix:         prefix,
 			part:           normalizedPart,
 			continuedPart:  continuedPart,
+			observedEnd:    observedEnd,
 			inIngested:     true,
 		}
 		entries = append(entries, ingestedRolloverRow{

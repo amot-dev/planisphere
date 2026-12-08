@@ -31,6 +31,7 @@ export {
   GetSidebarStats,
   GetStartCandidates,
   GetWaypointDetails,
+  GetWaypointDetailsBatch,
   ImportEDDiscoveryHistory,
   ListCommanderLoadGamesOnDate,
   ListExpeditions,

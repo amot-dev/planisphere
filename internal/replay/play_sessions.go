@@ -3,6 +3,7 @@ package replay
 import (
 	"cmp"
 	"encoding/json"
+	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -50,10 +51,23 @@ type journalFileMeta struct {
 	inIngested       bool
 }
 
+// IngestedJournalMeta holds an immutable snapshot of ingested_journals file
+// bounds and linked multi-part rollover successors for play-session queries.
+type IngestedJournalMeta struct {
+	byName map[string]journalFileMeta
+}
+
+func (meta *IngestedJournalMeta) clone() map[string]journalFileMeta {
+	if meta == nil || len(meta.byName) == 0 {
+		return make(map[string]journalFileMeta)
+	}
+	return maps.Clone(meta.byName)
+}
+
 func (meta *journalFileMeta) resolveObservedEnd() time.Time {
-	if meta.lastTimestamp != "" {
+	if meta.observedEnd.IsZero() && meta.lastTimestamp != "" {
 		if parsedLast, valid := parseOptionalTime(meta.lastTimestamp); valid {
-			meta.observedEnd = laterTime(meta.observedEnd, parsedLast)
+			meta.observedEnd = parsedLast
 		}
 		meta.lastTimestamp = ""
 	}
@@ -108,7 +122,19 @@ func parseTimePlayedBytes(rawJSON []byte) (int64, bool) {
 // QueryPlaySessionsScoped reconstructs contiguous play sessions per commander
 // profile overlapping [startTimestamp, endTimestamp] for scope.
 func QueryPlaySessionsScoped(queryer db.Queryer, startTimestamp, endTimestamp string, scope ProfileScope) ([]PlaySession, error) {
-	sessionsByProfile, queryError := queryPlaySessionsByProfile(queryer, startTimestamp, endTimestamp, scope)
+	return QueryPlaySessionsWithMetaScoped(queryer, startTimestamp, endTimestamp, scope, nil)
+}
+
+// QueryPlaySessionsWithMetaScoped reconstructs contiguous play sessions per
+// commander profile overlapping [startTimestamp, endTimestamp] for scope,
+// cloning ingestedMeta when non-nil instead of rescanning ingested_journals.
+func QueryPlaySessionsWithMetaScoped(
+	queryer db.Queryer,
+	startTimestamp, endTimestamp string,
+	scope ProfileScope,
+	ingestedMeta *IngestedJournalMeta,
+) ([]PlaySession, error) {
+	sessionsByProfile, queryError := queryPlaySessionsByProfile(queryer, startTimestamp, endTimestamp, scope, ingestedMeta)
 	if queryError != nil {
 		return nil, queryError
 	}
@@ -146,13 +172,21 @@ func playSessionScopeClause(queryer db.Queryer, scope ProfileScope, tableAlias s
 	return ""
 }
 
+func resolveIngestedJournalMetaMap(queryer db.Queryer, ingestedMeta *IngestedJournalMeta) (map[string]journalFileMeta, error) {
+	if ingestedMeta != nil {
+		return ingestedMeta.clone(), nil
+	}
+	return loadIngestedJournalMeta(queryer)
+}
+
 func queryPlaySessionsByProfile(
 	queryer db.Queryer,
 	startTimestamp, endTimestamp string,
 	scope ProfileScope,
+	ingestedMeta *IngestedJournalMeta,
 ) (map[playProfileKey][]PlaySession, error) {
 	scopeClause := playSessionScopeClause(queryer, scope, "")
-	ingestedMetaByName, ingestedError := loadIngestedJournalMeta(queryer)
+	ingestedMetaByName, ingestedError := resolveIngestedJournalMetaMap(queryer, ingestedMeta)
 	if ingestedError != nil {
 		return nil, ingestedError
 	}
@@ -260,6 +294,17 @@ func SumPlayDuration(sessions []PlaySession, fromTimestamp, toTimestamp string) 
 // scoped profiles using Frontier's latest Statistics.Exploration.Time_Played
 // plus post-Statistics active play time, falling back to session replay.
 func QueryCareerPlayDurationScoped(queryer db.Queryer, scope ProfileScope) (time.Duration, bool, error) {
+	return QueryCareerPlayDurationWithMetaScoped(queryer, scope, nil)
+}
+
+// QueryCareerPlayDurationWithMetaScoped computes cumulative career play duration
+// across scoped profiles using ingestedMeta when non-nil instead of rescanning
+// ingested_journals.
+func QueryCareerPlayDurationWithMetaScoped(
+	queryer db.Queryer,
+	scope ProfileScope,
+	ingestedMeta *IngestedJournalMeta,
+) (time.Duration, bool, error) {
 	if !scope.IsAllEnabled() && len(scope.normalizedIDs()) == 0 {
 		return 0, false, nil
 	}
@@ -268,7 +313,7 @@ func QueryCareerPlayDurationScoped(queryer db.Queryer, scope ProfileScope) (time
 		return 0, false, anchorError
 	}
 	if len(anchors) == 0 {
-		sessions, sessionsError := QueryPlaySessionsScoped(queryer, "", "", scope)
+		sessions, sessionsError := QueryPlaySessionsWithMetaScoped(queryer, "", "", scope, ingestedMeta)
 		if sessionsError != nil {
 			return 0, false, sessionsError
 		}
@@ -276,7 +321,7 @@ func QueryCareerPlayDurationScoped(queryer db.Queryer, scope ProfileScope) (time
 		return duration, found, nil
 	}
 
-	tailSessionsByProfile, tailError := queryPlaySessionsByProfile(queryer, earliestAnchor, "", scope)
+	tailSessionsByProfile, tailError := queryPlaySessionsByProfile(queryer, earliestAnchor, "", scope, ingestedMeta)
 	if tailError != nil {
 		return 0, false, tailError
 	}
@@ -288,7 +333,7 @@ func QueryCareerPlayDurationScoped(queryer db.Queryer, scope ProfileScope) (time
 	if len(uncoveredIDs) == 0 {
 		return totalDuration, true, nil
 	}
-	fallbackSessions, fallbackError := QueryPlaySessionsScoped(queryer, "", "", NewProfileScope(uncoveredIDs))
+	fallbackSessions, fallbackError := QueryPlaySessionsWithMetaScoped(queryer, "", "", NewProfileScope(uncoveredIDs), ingestedMeta)
 	if fallbackError != nil {
 		return 0, false, fallbackError
 	}

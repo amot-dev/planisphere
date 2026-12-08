@@ -30,11 +30,13 @@ type careerPlayDuration struct {
 }
 
 // PlaySessions caches reconstructed play sessions across bounded expedition
-// windows and career playtime totals across scoped profiles.
+// windows, career playtime totals across scoped profiles, and shared ingested
+// journal rollover metadata.
 type PlaySessions struct {
-	database *sql.DB
-	windows  *projection.KeyedCache[string, []PlaySession]
-	career   *projection.KeyedCache[string, careerPlayDuration]
+	database     *sql.DB
+	ingestedMeta *projection.Cache[*replay.IngestedJournalMeta]
+	windows      *projection.KeyedCache[string, []PlaySession]
+	career       *projection.KeyedCache[string, careerPlayDuration]
 }
 
 // NewPlaySessions creates a PlaySessions projection and registers it on bus.
@@ -43,6 +45,21 @@ func NewPlaySessions(dbConn *sql.DB, bus *projection.Bus) *PlaySessions {
 		Journal: playSessionsJournalEvents,
 		App:     playSessionsAppEvents,
 	}
+	sessions := &PlaySessions{
+		database: dbConn,
+	}
+	if bus != nil {
+		// Register ingestedMeta before windows and career so Bus.Publish invalidates
+		// upstream rollover metadata before downstream session caches advance generation.
+		sessions.ingestedMeta = projection.NewCache[*replay.IngestedJournalMeta](
+			bus,
+			"PlaySessionsIngestedMeta",
+			triggers,
+			func() (*replay.IngestedJournalMeta, error) {
+				return replay.LoadIngestedJournalMeta(sessions.database)
+			},
+		)
+	}
 	windows := projection.NewKeyedCache[string, []PlaySession](bus, "PlaySessions", triggers)
 	windows.SetInvalidationFilter(func(observed projection.Triggers, windowKey string) bool {
 		if observed.App.Intersects(playSessionsResetEvents) {
@@ -50,17 +67,24 @@ func NewPlaySessions(dbConn *sql.DB, bus *projection.Bus) *PlaySessions {
 		}
 		return !projection.WindowEndsBefore(windowKey, observed.EarliestTimestamp)
 	})
-	career := projection.NewKeyedCache[string, careerPlayDuration](bus, "PlaySessionsCareer", triggers)
-	return &PlaySessions{
-		database: dbConn,
-		windows:  windows,
-		career:   career,
-	}
+	sessions.windows = windows
+	sessions.career = projection.NewKeyedCache[string, careerPlayDuration](bus, "PlaySessionsCareer", triggers)
+	return sessions
 }
 
 // Triggers reports the journal and app events that invalidate PlaySessions.
 func (sessions *PlaySessions) Triggers() projection.Triggers {
 	return sessions.windows.Triggers()
+}
+
+// PeekScoped returns cached reconstructed play sessions overlapping
+// [startTimestamp, endTimestamp] for scope without querying SQLite on a miss.
+func (sessions *PlaySessions) PeekScoped(startTimestamp, endTimestamp string, scope replay.ProfileScope) ([]PlaySession, bool) {
+	if sessions.database == nil {
+		return nil, false
+	}
+	windowKey := startTimestamp + "|" + endTimestamp + scope.CacheKeySuffix()
+	return sessions.windows.Peek(windowKey)
 }
 
 // Sessions returns cached reconstructed play sessions overlapping
@@ -77,7 +101,14 @@ func (sessions *PlaySessions) SessionsScoped(startTimestamp, endTimestamp string
 	}
 	windowKey := startTimestamp + "|" + endTimestamp + scope.CacheKeySuffix()
 	return sessions.windows.GetOrLoad(windowKey, func() ([]PlaySession, error) {
-		return replay.QueryPlaySessionsScoped(sessions.database, startTimestamp, endTimestamp, scope)
+		if sessions.ingestedMeta == nil {
+			return replay.QueryPlaySessionsScoped(sessions.database, startTimestamp, endTimestamp, scope)
+		}
+		ingestedMeta, metaError := sessions.ingestedMeta.Get()
+		if metaError != nil {
+			return nil, metaError
+		}
+		return replay.QueryPlaySessionsWithMetaScoped(sessions.database, startTimestamp, endTimestamp, scope, ingestedMeta)
 	})
 }
 
@@ -88,11 +119,16 @@ func (sessions *PlaySessions) CareerDurationScoped(scope replay.ProfileScope) (t
 	}
 	cacheKey := "career" + scope.CacheKeySuffix()
 	cached, loadError := sessions.career.GetOrLoad(cacheKey, func() (careerPlayDuration, error) {
-		duration, found, queryError := replay.QueryCareerPlayDurationScoped(sessions.database, scope)
-		if queryError != nil {
-			return careerPlayDuration{}, queryError
+		if sessions.ingestedMeta == nil {
+			duration, found, queryError := replay.QueryCareerPlayDurationScoped(sessions.database, scope)
+			return careerPlayDuration{duration: duration, found: found}, queryError
 		}
-		return careerPlayDuration{duration: duration, found: found}, nil
+		ingestedMeta, metaError := sessions.ingestedMeta.Get()
+		if metaError != nil {
+			return careerPlayDuration{}, metaError
+		}
+		duration, found, queryError := replay.QueryCareerPlayDurationWithMetaScoped(sessions.database, scope, ingestedMeta)
+		return careerPlayDuration{duration: duration, found: found}, queryError
 	})
 	if loadError != nil {
 		return 0, false, loadError

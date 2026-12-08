@@ -439,3 +439,34 @@ func TestSumPlayDurationBinarySearchMultiProfilePointAndLiteral(testingContext *
 		}
 	}
 }
+
+func TestQueryPlaySessionsWithMetaScopedPreservesTruncatedOverlapAcrossClones(testingContext *testing.T) {
+	databaseConnection := dbtest.OpenMemory(testingContext)
+	journaltest.IngestFiles(testingContext, databaseConnection, map[string][]string{
+		"Journal.2026-06-25T100000.01.log": {
+			`{"timestamp":"2026-06-25T10:00:00Z","event":"Commander","FID":"FT1","Name":"CmdrTrunc"}`,
+			`{"timestamp":"2026-06-25T10:05:00Z","event":"FSDJump","StarSystem":"TruncStart","SystemAddress":8101,"StarPos":[0,0,0],"JumpDist":10.0}`,
+			`{"timestamp":"2026-06-25T10:20:00Z","event":"FSDJump","StarSystem":"TruncMid","SystemAddress":8102,"StarPos":[5,0,0],"JumpDist":5.0}`,
+			`{"timestamp":"2026-06-25T10:40:00Z","event":"FSDJump","StarSystem":"TruncEnd","SystemAddress":8103,"StarPos":[10,0,0],"JumpDist":10.0}`,
+		},
+	})
+
+	sharedMeta, metaError := replay.LoadIngestedJournalMeta(databaseConnection)
+	if metaError != nil {
+		testingContext.Fatalf("LoadIngestedJournalMeta: %v", metaError)
+	}
+	// First query mutates its cloned map (resolving observedEnd and appending spans); a second query starting
+	// mid-file (10:15 > first_timestamp 10:00) must still detect overlap via last_timestamp (10:40).
+	for pass := 0; pass < 2; pass++ {
+		sessions, queryError := replay.QueryPlaySessionsWithMetaScoped(
+			databaseConnection, "2026-06-25T10:15:00Z", "2026-06-25T10:50:00Z", replay.ProfileScope{}, sharedMeta,
+		)
+		if queryError != nil {
+			testingContext.Fatalf("pass %d QueryPlaySessionsWithMetaScoped: %v", pass, queryError)
+		}
+		clippedDuration, found := replay.SumPlayDuration(sessions, "2026-06-25T10:15:00Z", "2026-06-25T10:50:00Z")
+		if !found || clippedDuration != 20*time.Minute {
+			testingContext.Fatalf("pass %d truncated overlap duration = %v (found=%v), want 20m", pass, clippedDuration, found)
+		}
+	}
+}

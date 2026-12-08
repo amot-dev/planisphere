@@ -56,6 +56,16 @@ func (history *ShipHistory) Triggers() projection.Triggers {
 	return history.windows.Triggers()
 }
 
+// PeekScoped returns cached chronological player ship switches covering
+// [startTimestamp, endTimestamp] for scope without querying SQLite on a miss.
+func (history *ShipHistory) PeekScoped(startTimestamp, endTimestamp string, scope replay.ProfileScope) ([]ShipSwitch, bool) {
+	if history.database == nil {
+		return nil, false
+	}
+	windowKey := startTimestamp + "|" + endTimestamp + scope.CacheKeySuffix()
+	return history.windows.Peek(windowKey)
+}
+
 // Timeline returns cached chronological player ship switches covering
 // [startTimestamp, endTimestamp] across globally enabled profiles, seeded with
 // the active ship at or before startTimestamp.

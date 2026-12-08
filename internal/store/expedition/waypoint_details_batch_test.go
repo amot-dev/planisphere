@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"planisphere/internal/sources/journal"
 	"planisphere/internal/store/expedition"
 	"planisphere/internal/testutil/dbtest"
 	"planisphere/internal/testutil/expeditiontest"
@@ -256,6 +257,44 @@ func TestDetailsBatchParityAndEffectiveStartFromRows(testingContext *testing.T) 
 			activeLegs[0].ShipsUsed, activeLegs[1].ShipsUsed, activeLegs[2].ShipsUsed, activeLegs[3].ShipsUsed)
 	}
 
+	// Verify DetailsForRows parity, requested ordering, deduplication, and ineligible/non-waypoint filtering.
+	if emptyBatch, emptyErr := expedition.DetailsForRows(databaseConnection, expeditionRecord.ID, nil, freshActiveProjections); emptyErr != nil || emptyBatch == nil || len(emptyBatch) != 0 {
+		testingContext.Fatalf("expected non-nil empty slice for empty DetailsForRows, got %v err=%v", emptyBatch, emptyErr)
+	}
+	originID := activePlan.Rows[0].Row.ID
+	alphaLegID := activePlan.Rows[1].Row.ID
+	regionHeaderID := activePlan.Rows[2].Row.ID
+	gammaSwapID := activePlan.Rows[4].Row.ID
+	deltaCurrentID := activePlan.Rows[5].Row.ID
+	epsilonFutureID := activePlan.Rows[6].Row.ID
+
+	mixedRequestIDs := []int64{deltaCurrentID, regionHeaderID, gammaSwapID, epsilonFutureID, originID, gammaSwapID, 999999}
+	mixedBatch, mixedErr := expedition.DetailsForRows(databaseConnection, expeditionRecord.ID, mixedRequestIDs, freshActiveProjections)
+	if mixedErr != nil || len(mixedBatch) != 3 {
+		testingContext.Fatalf("DetailsForRows mixed subset: len=%d err=%v (%+v)", len(mixedBatch), mixedErr, mixedBatch)
+	}
+	expectedOrder := []int64{deltaCurrentID, gammaSwapID, originID}
+	for index, expectedRowID := range expectedOrder {
+		singleDetail, singleErr := expedition.Details(databaseConnection, expectedRowID, freshActiveProjections)
+		if singleErr != nil {
+			testingContext.Fatalf("Details(%d): %v", expectedRowID, singleErr)
+		}
+		normalizedDetail := mixedBatch[index]
+		normalizeOpenWindowElapsed(testingContext, fmt.Sprintf("DetailsForRows[%d]", index), &normalizedDetail, singleDetail)
+		if !reflect.DeepEqual(normalizedDetail, singleDetail) {
+			testingContext.Fatalf("DetailsForRows[%d] mismatch:\nbatch:  %+v\nsingle: %+v", index, normalizedDetail, singleDetail)
+		}
+	}
+
+	// Verify DetailsForRows across legs-only subset without origin (exercises shared computeBatchPlaySpan without preloaded origin sessions).
+	legsOnlyBatch, legsOnlyErr := expedition.DetailsForRows(databaseConnection, expeditionRecord.ID, []int64{gammaSwapID, alphaLegID}, freshActiveProjections)
+	if legsOnlyErr != nil || len(legsOnlyBatch) != 2 || legsOnlyBatch[0].RowID != gammaSwapID || legsOnlyBatch[1].RowID != alphaLegID {
+		testingContext.Fatalf("DetailsForRows legs-only subset: %+v err=%v", legsOnlyBatch, legsOnlyErr)
+	}
+	if !reflect.DeepEqual(legsOnlyBatch[0], activeLegs[2]) || !reflect.DeepEqual(legsOnlyBatch[1], activeLegs[0]) {
+		testingContext.Fatalf("DetailsForRows legs-only parity mismatch:\ngot:  %+v\nwant: [%+v %+v]", legsOnlyBatch, activeLegs[2], activeLegs[0])
+	}
+
 	if completeError := expedition.CompleteTx(databaseConnection, expeditionRecord.ID); completeError != nil {
 		testingContext.Fatalf("CompleteTx: %v", completeError)
 	}
@@ -292,4 +331,167 @@ func TestDetailsBatchParityAndEffectiveStartFromRows(testingContext *testing.T) 
 	if _, noTableLegs, noTableError := expedition.DetailsBatch(databaseConnection, completedPlan, coldProjections); noTableError != nil || len(noTableLegs) != 3 {
 		testingContext.Fatalf("expected cold DetailsBatch to succeed without expedition tables, got len=%d err=%v", len(noTableLegs), noTableError)
 	}
+	if _, dropJournalsErr := databaseConnection.Exec(`DROP TABLE ingested_journals`); dropJournalsErr != nil {
+		testingContext.Fatalf("drop ingested_journals: %v", dropJournalsErr)
+	}
+	if _, warmBatchLegs, warmBatchErr := expedition.DetailsBatch(databaseConnection, completedPlan, coldProjections); warmBatchErr != nil || len(warmBatchLegs) != 3 {
+		testingContext.Fatalf("expected warm DetailsBatch to reuse cached unified PlaySessions without SQL, got len=%d err=%v", len(warmBatchLegs), warmBatchErr)
+	}
+}
+
+func assertBatchSliceMatchesDetails(
+	testingContext *testing.T,
+	databaseConnection *sql.DB,
+	rowIDs []int64,
+	batchDetails []expedition.WaypointDetails,
+	proj *expedition.Projections,
+) {
+	testingContext.Helper()
+	if len(batchDetails) != len(rowIDs) {
+		testingContext.Fatalf("DetailsForRows(%v) length = %d, want %d", rowIDs, len(batchDetails), len(rowIDs))
+	}
+	for index, rowID := range rowIDs {
+		singleDetail, singleErr := expedition.Details(databaseConnection, rowID, proj)
+		if singleErr != nil {
+			testingContext.Fatalf("Details(%d): %v", rowID, singleErr)
+		}
+		normalizedBatch := batchDetails[index]
+		normalizeOpenWindowElapsed(testingContext, fmt.Sprintf("row[%d]", rowID), &normalizedBatch, singleDetail)
+		if !reflect.DeepEqual(normalizedBatch, singleDetail) {
+			testingContext.Fatalf("row %d parity mismatch:\nbatch:  %+v\nsingle: %+v", rowID, normalizedBatch, singleDetail)
+		}
+	}
+}
+
+func TestDetailsForRowsPreservesWarmClosedCachesAndBoundsJumpQueries(testingContext *testing.T) {
+	databaseConnection := dbtest.OpenMemory(testingContext)
+	eventBus, proj := expeditiontest.NewProjections(databaseConnection)
+
+	const (
+		closedJournalFile = "Journal.2026-09-01T100000.01.log"
+		activeJournalFile = "Journal.2026-09-02T090000.01.log"
+	)
+	journaltest.IngestFiles(testingContext, databaseConnection, map[string][]string{
+		closedJournalFile: {
+			`{"timestamp":"2026-09-01T10:00:00Z","event":"Fileheader","part":1,"gameversion":"4.0.0.1800","build":"r301234/r0 ","Odyssey":true}`,
+			`{"timestamp":"2026-09-01T10:00:00Z","event":"LoadGame","Commander":"CmdrWarm","FID":"FW1","Ship":"mandalay","Ship_Localised":"Mandalay","ShipID":1,"Odyssey":true}`,
+			`{"timestamp":"2026-09-01T10:05:00Z","event":"Location","StarSystem":"Sol","SystemAddress":1001,"StarPos":[0,0,0]}`,
+			`{"timestamp":"2026-09-01T11:00:00Z","event":"FSDJump","StarSystem":"Alpha Transit","SystemAddress":2001,"StarPos":[25,0,0],"JumpDist":25.0}`,
+			`{"timestamp":"2026-09-01T11:15:00Z","event":"LoadGame","Commander":"CmdrWarm","FID":"FW1","Ship":"mandalay","Ship_Localised":"Mandalay","ShipID":1,"Odyssey":true}`,
+			`{"timestamp":"2026-09-01T11:40:00Z","event":"FSDJump","StarSystem":"Alpha Closed","SystemAddress":2002,"StarPos":[55,0,0],"JumpDist":30.0}`,
+			`{"timestamp":"2026-09-01T11:55:00Z","event":"LoadGame","Commander":"CmdrWarm","FID":"FW1","Ship":"mandalay","Ship_Localised":"Mandalay","ShipID":1,"Odyssey":true}`,
+			`{"timestamp":"2026-09-01T12:00:00Z","event":"FSDJump","StarSystem":"Beta Mid","SystemAddress":3001,"StarPos":[75,0,0],"JumpDist":20.0}`,
+			`{"timestamp":"2026-09-01T12:20:00Z","event":"ShipyardSwap","ShipType":"anaconda","ShipType_Localised":"Anaconda","ShipID":2}`,
+			`{"timestamp":"2026-09-01T13:00:00Z","event":"FSDJump","StarSystem":"Beta Swap","SystemAddress":3002,"StarPos":[110,0,0],"JumpDist":35.0}`,
+			`{"timestamp":"2026-09-01T13:30:00Z","event":"FSDJump","StarSystem":"Gamma Outbound","SystemAddress":4001,"StarPos":[125,0,0],"JumpDist":15.0}`,
+			`{"timestamp":"2026-09-01T13:35:00Z","event":"Shutdown"}`,
+		},
+		activeJournalFile: {
+			`{"timestamp":"2026-09-02T09:00:00Z","event":"Fileheader","part":1,"gameversion":"4.0.0.1800","build":"r301234/r0 ","Odyssey":true}`,
+			`{"timestamp":"2026-09-02T09:00:00Z","event":"LoadGame","Commander":"CmdrWarm","FID":"FW1","Ship":"anaconda","Ship_Localised":"Anaconda","ShipID":2,"Odyssey":true}`,
+			`{"timestamp":"2026-09-02T09:20:00Z","event":"FSDJump","StarSystem":"Gamma Hop","SystemAddress":4002,"StarPos":[150,0,0],"JumpDist":25.0}`,
+		},
+	})
+
+	expeditionRecord := mustCreateWithWaypoints(testingContext, databaseConnection, "Warm Cache Batch", "",
+		expedition.SeedWaypoint{SystemName: "Sol"},
+		expedition.SeedWaypoint{SystemName: "Alpha Closed"},
+		expedition.SeedWaypoint{SystemName: "Beta Swap"},
+		expedition.SeedWaypoint{SystemName: "Gamma Active"},
+	)
+	if startErr := expedition.StartTx(databaseConnection, expeditionRecord.ID, "2026-09-01T10:05:00Z", 0); startErr != nil {
+		testingContext.Fatalf("StartTx: %v", startErr)
+	}
+	startedExpedition, getErr := expedition.Get(databaseConnection, expeditionRecord.ID)
+	if getErr != nil {
+		testingContext.Fatalf("Get: %v", getErr)
+	}
+	rows, listErr := expedition.ListRows(databaseConnection, expeditionRecord.ID)
+	if listErr != nil || len(rows) != 4 {
+		testingContext.Fatalf("ListRows: len=%d err=%v", len(rows), listErr)
+	}
+	originID, alphaID, betaSwapID, gammaActiveID := rows[0].ID, rows[1].ID, rows[2].ID, rows[3].ID
+	expScope := startedExpedition.ProfileScope()
+
+	// Open Origin #1, Alpha Closed, and Gamma Active individually so their per-drawer caches are warm.
+	for _, warmRowID := range []int64{originID, alphaID, gammaActiveID} {
+		if _, err := expedition.Details(databaseConnection, warmRowID, proj); err != nil {
+			testingContext.Fatalf("warm Details(%d): %v", warmRowID, err)
+		}
+	}
+
+	// Live jump on active leg evicts open-ended Gamma Active while preserving closed Origin #1 and Alpha Closed.
+	journaltest.InsertParsedLines(testingContext, databaseConnection,
+		`{"timestamp":"2026-09-02T09:40:00Z","event":"FSDJump","StarSystem":"Gamma Live","SystemAddress":4003,"StarPos":[170,0,0],"JumpDist":20.0}`,
+	)
+	if _, execErr := databaseConnection.Exec(
+		`UPDATE journal_events SET source_file = ? WHERE timestamp = '2026-09-02T09:40:00Z';
+		 UPDATE ingested_journals SET last_timestamp = '2026-09-02T09:40:00Z' WHERE file_name = ?`,
+		activeJournalFile, activeJournalFile,
+	); execErr != nil {
+		testingContext.Fatal(execErr)
+	}
+	eventBus.PublishJournalRange(journal.NewEventSet(journal.EventFSDJump), "2026-09-02T09:40:00Z", "2026-09-02T09:40:00Z")
+
+	// Silently insert an early Shutdown in SQLite without publishing: any SQL PlaySessions rescan of Origin #1 or Alpha Closed would shrink from 3600s.
+	journaltest.InsertParsedLines(testingContext, databaseConnection, `{"timestamp":"2026-09-01T10:15:00Z","event":"Shutdown"}`)
+	if _, execErr := databaseConnection.Exec(`UPDATE journal_events SET source_file = ? WHERE timestamp = '2026-09-01T10:15:00Z'`, closedJournalFile); execErr != nil {
+		testingContext.Fatal(execErr)
+	}
+
+	// Refreshing [Origin #1, Active Open-Ended Leg] must hit Origin #1's warm closed entry (3600s), never populate "|", and match Details.
+	originAndActive, originActiveErr := expedition.DetailsForRows(databaseConnection, expeditionRecord.ID, []int64{originID, gammaActiveID}, proj)
+	if originActiveErr != nil {
+		testingContext.Fatalf("DetailsForRows([origin, active]): %v", originActiveErr)
+	}
+	if _, openGlobalWarm := proj.PlaySessions.PeekScoped("", "", expScope); openGlobalWarm {
+		testingContext.Fatalf("expected DetailsForRows([origin, active]) never to populate open-ended \"|\" PlaySessions key")
+	}
+	assertBatchSliceMatchesDetails(testingContext, databaseConnection, []int64{originID, gammaActiveID}, originAndActive, proj)
+	if originAndActive[0].InGameSeconds == nil || *originAndActive[0].InGameSeconds != 3600 ||
+		originAndActive[1].InGameSeconds == nil || *originAndActive[1].InGameSeconds != 2700 {
+		testingContext.Fatalf("unexpected play durations for [origin, active]: origin=%v active=%v",
+			originAndActive[0].InGameSeconds, originAndActive[1].InGameSeconds)
+	}
+
+	// Evict open-ended PlaySessions and ShipHistory on Gamma Active while keeping TimeRangeStats warm, then arm SQLite tripwires:
+	// - Mutate 11:15:00Z inside Alpha Closed into a Sidewinder swap to detect any ShipHistory cache bypass on Alpha Closed.
+	// - Corrupt raw_json on FSDJumps in Alpha Closed (11:40:00Z) and Gamma Active (09:40:00Z) so QueryJumpTimestampsScoped fails if not strictly bounded to Beta Swap.
+	eventBus.PublishJournalRange(journal.NewEventSet(journal.EventShipyardSwap), "2026-09-02T09:41:00Z", "2026-09-02T09:41:00Z")
+	if _, execErr := databaseConnection.Exec(
+		`UPDATE journal_events SET event = 'ShipyardSwap', raw_json = '{"timestamp":"2026-09-01T11:15:00Z","event":"ShipyardSwap","ShipType":"sidewinder","ShipType_Localised":"Sidewinder","ShipID":9}' WHERE timestamp = '2026-09-01T11:15:00Z';
+		 UPDATE journal_events SET raw_json = 'not-json' WHERE timestamp IN ('2026-09-01T11:40:00Z', '2026-09-02T09:40:00Z')`,
+	); execErr != nil {
+		testingContext.Fatal(execErr)
+	}
+
+	legRefresh, legRefreshErr := expedition.DetailsForRows(databaseConnection, expeditionRecord.ID, []int64{alphaID, betaSwapID, gammaActiveID}, proj)
+	if legRefreshErr != nil {
+		testingContext.Fatalf("DetailsForRows([alpha, beta, gamma]): %v", legRefreshErr)
+	}
+	if legRefresh[0].InGameSeconds == nil || *legRefresh[0].InGameSeconds != 1800 ||
+		!reflect.DeepEqual(legRefresh[0].ShipsUsed, []string{"Mandalay"}) ||
+		!reflect.DeepEqual(legRefresh[1].ShipsUsed, []string{"Mandalay", "Anaconda"}) ||
+		!reflect.DeepEqual(legRefresh[2].ShipsUsed, []string{"Anaconda"}) {
+		testingContext.Fatalf("unexpected warm/bounded leg refresh results: %+v", legRefresh)
+	}
+	if _, betaPerLegWarm := proj.PlaySessions.PeekScoped("2026-09-01T12:00:00Z", "2026-09-01T13:30:00Z", expScope); betaPerLegWarm {
+		testingContext.Fatalf("expected Beta Swap closed per-leg key to still be cold before [origin, beta] refresh")
+	}
+
+	// Refreshing [Warm Origin #1, Cold Closed Beta Swap] must skip ("", unifiedTo) fusion, hit warm Origin #1, and populate Beta Swap's closed per-leg key.
+	closedOriginAndSwap, closedErr := expedition.DetailsForRows(databaseConnection, expeditionRecord.ID, []int64{originID, betaSwapID}, proj)
+	if closedErr != nil {
+		testingContext.Fatalf("DetailsForRows([origin, beta]): %v", closedErr)
+	}
+	if _, fusedWarm := proj.PlaySessions.PeekScoped("", "2026-09-01T13:30:00Z", expScope); fusedWarm {
+		testingContext.Fatalf("expected warm Origin #1 to skip (\"\", unifiedTo) fusion")
+	}
+	if _, betaWarm := proj.PlaySessions.PeekScoped("2026-09-01T12:00:00Z", "2026-09-01T13:30:00Z", expScope); !betaWarm ||
+		closedOriginAndSwap[0].InGameSeconds == nil || *closedOriginAndSwap[0].InGameSeconds != 3600 {
+		testingContext.Fatalf("expected Beta Swap closed key populated and Origin #1 warm hit (3600s), got betaWarm=%v origin=%v",
+			betaWarm, closedOriginAndSwap[0].InGameSeconds)
+	}
+	assertBatchSliceMatchesDetails(testingContext, databaseConnection, []int64{alphaID, betaSwapID, gammaActiveID}, legRefresh, proj)
+	assertBatchSliceMatchesDetails(testingContext, databaseConnection, []int64{originID, betaSwapID}, closedOriginAndSwap, proj)
 }

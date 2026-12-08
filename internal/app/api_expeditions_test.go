@@ -111,6 +111,7 @@ func TestExpeditionFacadeMetadataRegionOptionsCandidatesAndLifecycle(testingCont
 
 	// Mark Colonia as FCStop and verify OverrideCarrierStopArrival emits plan/expeditions and integrates with undo.
 	planBeforeStart := mustGetPlan(testingContext, testApp, createdExp.ID)
+	solRowID := planBeforeStart.Rows[1].Row.ID
 	coloniaRowID := planBeforeStart.Rows[2].Row.ID
 	beagleRowID := planBeforeStart.Rows[3].Row.ID
 	fcStop := true
@@ -144,6 +145,12 @@ func TestExpeditionFacadeMetadataRegionOptionsCandidatesAndLifecycle(testingCont
 	details, detailsErr := testApp.GetWaypointDetails(coloniaRowID)
 	if detailsErr != nil || details.RowID != coloniaRowID || details.Kind != "leg" || details.Metrics.Jumps != 1 {
 		testingContext.Fatalf("GetWaypointDetails = %+v err=%v", details, detailsErr)
+	}
+	batchDetails, batchErr := testApp.GetWaypointDetailsBatch(createdExp.ID, []int64{coloniaRowID, regionRow.ID, solRowID})
+	if batchErr != nil || len(batchDetails) != 2 ||
+		batchDetails[0].RowID != coloniaRowID || batchDetails[0].Metrics.Jumps != details.Metrics.Jumps ||
+		batchDetails[1].RowID != solRowID || batchDetails[1].Kind != "origin" {
+		testingContext.Fatalf("GetWaypointDetailsBatch = %+v err=%v", batchDetails, batchErr)
 	}
 
 	if err := testApp.CompleteExpedition(createdExp.ID); err != nil {

@@ -67,6 +67,8 @@ export function GetStartCandidates(arg1:number):Promise<app.StartCandidates>;
 
 export function GetWaypointDetails(arg1:number):Promise<expedition.WaypointDetails>;
 
+export function GetWaypointDetailsBatch(arg1:number,arg2:Array<number>):Promise<Array<expedition.WaypointDetails>>;
+
 export function ImportEDDiscoveryHistory(arg1:string):Promise<number>;
 
 export function ListCommanderLoadGamesOnDate(arg1:string,arg2:string):Promise<Array<replay.CommanderSession>>;

@@ -60,7 +60,7 @@ func populateWindowTelemetry(expeditionProjections *Projections, timeRange repla
 }
 
 func populateOriginWaypointDetails(
-	dbConn *sql.DB,
+	firstTimestamp string,
 	baselineScope replay.ProfileScope,
 	targetRow Row,
 	waypointDetails *WaypointDetails,
@@ -70,7 +70,6 @@ func populateOriginWaypointDetails(
 ) error {
 	waypointDetails.Kind = "origin"
 	waypointDetails.ArrivedAt = targetRow.VisitedAt
-	firstTimestamp := replay.FirstEventTimestampScoped(dbConn, baselineScope)
 	waypointDetails.From, waypointDetails.FromGalactic = firstTimestamp, reference.ToGalactic(firstTimestamp)
 	untilQuery := ""
 	if targetRow.DepartedAt != "" {
@@ -418,7 +417,8 @@ func Details(dbConn *sql.DB, rowID int64, expeditionProjections *Projections) (W
 	waypointDetails := WaypointDetails{RowID: rowID, Number: selfNumber, ShipsUsed: []string{}}
 	if selfNumber == 1 {
 		baselineScope := resolveOriginBaselineScope(dbConn, expeditionRecord)
-		if originError := populateOriginWaypointDetails(dbConn, baselineScope, targetRow, &waypointDetails, expeditionProjections, nil, false); originError != nil {
+		firstTimestamp := replay.FirstEventTimestampScoped(dbConn, baselineScope)
+		if originError := populateOriginWaypointDetails(firstTimestamp, baselineScope, targetRow, &waypointDetails, expeditionProjections, nil, false); originError != nil {
 			return waypointDetails, originError
 		}
 	} else if legError := populateLegDetails(dbConn, expeditionRecord, targetRow, rows, &waypointDetails, expeditionProjections); legError != nil {

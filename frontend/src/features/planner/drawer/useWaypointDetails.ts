@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { GetWaypointDetails } from '../../../api/backend'
+import { GetWaypointDetails, GetWaypointDetailsBatch } from '../../../api/backend'
 import { expedition } from '../../../api/models'
 
 /**
@@ -34,6 +34,20 @@ function pruneDrawerRecord<T>(
     }
   }
   return nextRecord ?? record
+}
+
+function clearLoadingForRows(
+  previous: Record<number, boolean>,
+  rowIds: Iterable<number>,
+): Record<number, boolean> {
+  let nextLoading: Record<number, boolean> | null = null
+  for (const rowId of rowIds) {
+    if (previous[rowId]) {
+      nextLoading ??= { ...previous }
+      nextLoading[rowId] = false
+    }
+  }
+  return nextLoading ?? previous
 }
 
 interface DrawerRevisionSnapshot {
@@ -131,65 +145,130 @@ export function useWaypointDetails(
     return map
   }, [plan?.rows])
 
-  const loadDetails = useCallback((rowId: number) => {
-    const requestExpeditionId = activeExpeditionIdRef.current
-    const requestDatabaseKey = databaseKeyRef.current
-    const requestTelemetryRevision = telemetryRevisionRef.current
-    const requestClosedRevision = closedWindowRevisionRef.current
-    const requestScopeSignature = commanderScopeSignatureRef.current
-    const requestSequence = (requestSeqByRowIdRef.current[rowId] ?? 0) + 1
-    requestSeqByRowIdRef.current[rowId] = requestSequence
-    const hasLoadedDetails = Boolean(detailsByIdRef.current[rowId]?.kind)
-    if (!hasLoadedDetails) {
-      setLoadingDetails((previous) => ({ ...previous, [rowId]: true }))
-    }
-    GetWaypointDetails(rowId)
-      .then((details) => {
-        if (
-          activeExpeditionIdRef.current !== requestExpeditionId ||
-          databaseKeyRef.current !== requestDatabaseKey ||
-          requestSeqByRowIdRef.current[rowId] !== requestSequence
-        ) {
-          return
-        }
-        if (!details || !details.kind) {
-          delete loadedTelemetryRevisionByIdRef.current[rowId]
-          delete loadedClosedRevisionByIdRef.current[rowId]
-          delete loadedScopeSignatureByIdRef.current[rowId]
-          return
-        }
-        loadedTelemetryRevisionByIdRef.current[rowId] = requestTelemetryRevision
-        loadedClosedRevisionByIdRef.current[rowId] = requestClosedRevision
-        loadedScopeSignatureByIdRef.current[rowId] = requestScopeSignature
-        setDetailsById((previous) => {
-          const nextDetails = { ...previous, [rowId]: details }
-          detailsByIdRef.current = nextDetails
-          return nextDetails
-        })
-      })
-      .catch((detailsError) => {
-        if (
-          activeExpeditionIdRef.current === requestExpeditionId &&
-          databaseKeyRef.current === requestDatabaseKey &&
-          requestSeqByRowIdRef.current[rowId] === requestSequence
-        ) {
-          delete loadedTelemetryRevisionByIdRef.current[rowId]
-          delete loadedClosedRevisionByIdRef.current[rowId]
-          delete loadedScopeSignatureByIdRef.current[rowId]
-          console.error('Failed to load waypoint details:', detailsError)
-        }
-      })
-      .finally(() => {
-        if (
-          activeExpeditionIdRef.current !== requestExpeditionId ||
-          databaseKeyRef.current !== requestDatabaseKey ||
-          requestSeqByRowIdRef.current[rowId] !== requestSequence
-        ) {
-          return
-        }
-        setLoadingDetails((previous) => (previous[rowId] ? { ...previous, [rowId]: false } : previous))
-      })
+  const clearLoadedRevisions = useCallback((rowId: number) => {
+    delete loadedTelemetryRevisionByIdRef.current[rowId]
+    delete loadedClosedRevisionByIdRef.current[rowId]
+    delete loadedScopeSignatureByIdRef.current[rowId]
   }, [])
+
+  const recordLoadedRevisions = useCallback(
+    (rowId: number, telemetryRev: number, closedRev: number, scopeSig: string) => {
+      loadedTelemetryRevisionByIdRef.current[rowId] = telemetryRev
+      loadedClosedRevisionByIdRef.current[rowId] = closedRev
+      loadedScopeSignatureByIdRef.current[rowId] = scopeSig
+    },
+    [],
+  )
+
+  const loadDetails = useCallback(
+    (rowId: number) => {
+      const requestExpeditionId = activeExpeditionIdRef.current
+      const requestDatabaseKey = databaseKeyRef.current
+      const requestTelemetryRevision = telemetryRevisionRef.current
+      const requestClosedRevision = closedWindowRevisionRef.current
+      const requestScopeSignature = commanderScopeSignatureRef.current
+      const requestSequence = (requestSeqByRowIdRef.current[rowId] ?? 0) + 1
+      requestSeqByRowIdRef.current[rowId] = requestSequence
+      if (!detailsByIdRef.current[rowId]?.kind) {
+        setLoadingDetails((previous) => ({ ...previous, [rowId]: true }))
+      }
+      const isCurrentRequest = () =>
+        activeExpeditionIdRef.current === requestExpeditionId &&
+        databaseKeyRef.current === requestDatabaseKey &&
+        requestSeqByRowIdRef.current[rowId] === requestSequence
+
+      GetWaypointDetails(rowId)
+        .then((details) => {
+          if (!isCurrentRequest()) return
+          setLoadingDetails((previous) => (previous[rowId] ? { ...previous, [rowId]: false } : previous))
+          if (!details || !details.kind) {
+            clearLoadedRevisions(rowId)
+            return
+          }
+          recordLoadedRevisions(rowId, requestTelemetryRevision, requestClosedRevision, requestScopeSignature)
+          setDetailsById((previous) => {
+            const nextDetails = { ...previous, [rowId]: details }
+            detailsByIdRef.current = nextDetails
+            return nextDetails
+          })
+        })
+        .catch((detailsError) => {
+          if (!isCurrentRequest()) return
+          clearLoadedRevisions(rowId)
+          setLoadingDetails((previous) => (previous[rowId] ? { ...previous, [rowId]: false } : previous))
+          console.error('Failed to load waypoint details:', detailsError)
+        })
+    },
+    [clearLoadedRevisions, recordLoadedRevisions],
+  )
+
+  const loadDetailsBatch = useCallback(
+    (rowIds: number[]) => {
+      const requestExpeditionId = activeExpeditionIdRef.current
+      if (requestExpeditionId == null || rowIds.length === 0) return
+      const requestDatabaseKey = databaseKeyRef.current
+      const requestTelemetryRevision = telemetryRevisionRef.current
+      const requestClosedRevision = closedWindowRevisionRef.current
+      const requestScopeSignature = commanderScopeSignatureRef.current
+      const capturedSeqByRowId: Record<number, number> = {}
+      const uncachedRowIds: number[] = []
+      for (const rowId of rowIds) {
+        const requestSequence = (requestSeqByRowIdRef.current[rowId] ?? 0) + 1
+        requestSeqByRowIdRef.current[rowId] = requestSequence
+        capturedSeqByRowId[rowId] = requestSequence
+        if (!detailsByIdRef.current[rowId]?.kind) uncachedRowIds.push(rowId)
+      }
+      if (uncachedRowIds.length > 0) {
+        setLoadingDetails((previous) => {
+          const nextLoading = { ...previous }
+          for (const rowId of uncachedRowIds) nextLoading[rowId] = true
+          return nextLoading
+        })
+      }
+      const collectCurrentRowIds = () =>
+        activeExpeditionIdRef.current === requestExpeditionId &&
+        databaseKeyRef.current === requestDatabaseKey
+          ? rowIds.filter((rowId) => requestSeqByRowIdRef.current[rowId] === capturedSeqByRowId[rowId])
+          : []
+
+      GetWaypointDetailsBatch(requestExpeditionId, rowIds)
+        .then((batchDetails) => {
+          const currentRowIds = collectCurrentRowIds()
+          if (currentRowIds.length === 0) return
+          const returnedByRowId = new Map<number, expedition.WaypointDetails>()
+          for (const detail of batchDetails ?? []) {
+            if (detail?.kind && detail.rowId > 0) returnedByRowId.set(detail.rowId, detail)
+          }
+          const resolvedEntries: Array<[number, expedition.WaypointDetails]> = []
+          for (const rowId of currentRowIds) {
+            const detail = returnedByRowId.get(rowId)
+            if (!detail) {
+              clearLoadedRevisions(rowId)
+              continue
+            }
+            recordLoadedRevisions(rowId, requestTelemetryRevision, requestClosedRevision, requestScopeSignature)
+            resolvedEntries.push([rowId, detail])
+          }
+          setLoadingDetails((previous) => clearLoadingForRows(previous, currentRowIds))
+          if (resolvedEntries.length > 0) {
+            setDetailsById((previous) => {
+              const nextDetails = { ...previous }
+              for (const [rowId, detail] of resolvedEntries) nextDetails[rowId] = detail
+              detailsByIdRef.current = nextDetails
+              return nextDetails
+            })
+          }
+        })
+        .catch((batchError) => {
+          const currentRowIds = collectCurrentRowIds()
+          if (currentRowIds.length === 0) return
+          for (const rowId of currentRowIds) clearLoadedRevisions(rowId)
+          setLoadingDetails((previous) => clearLoadingForRows(previous, currentRowIds))
+          console.error('Failed to load waypoint details batch:', batchError)
+        })
+    },
+    [clearLoadedRevisions, recordLoadedRevisions],
+  )
 
   // Reset open drawers and cached payloads when switching expeditions, switching databases, or entering planning mode.
   useEffect(() => {
@@ -214,9 +293,7 @@ export function useWaypointDetails(
     if (!plan || isPlanning || isOptimisticPlan) return
 
     const invalidatePrunedRow = (rowId: number) => {
-      delete loadedTelemetryRevisionByIdRef.current[rowId]
-      delete loadedClosedRevisionByIdRef.current[rowId]
-      delete loadedScopeSignatureByIdRef.current[rowId]
+      clearLoadedRevisions(rowId)
       requestSeqByRowIdRef.current[rowId] = (requestSeqByRowIdRef.current[rowId] ?? 0) + 1
     }
     const nextExpanded = pruneDrawerRecord(
@@ -235,6 +312,7 @@ export function useWaypointDetails(
     }
     setLoadingDetails((previous) => pruneDrawerRecord(previous, rowViewById))
 
+    const staleRowIds: number[] = []
     for (const [idString, isOpen] of Object.entries(expandedRowIdsRef.current)) {
       if (!isOpen) continue
       const rowId = Number(idString)
@@ -258,14 +336,27 @@ export function useWaypointDetails(
       ) {
         continue
       }
-      loadDetails(rowId)
+      staleRowIds.push(rowId)
+    }
+    if (staleRowIds.length === 1) {
+      loadDetails(staleRowIds[0])
+    } else if (staleRowIds.length > 1) {
+      if (activeExpeditionIdRef.current != null) {
+        loadDetailsBatch(staleRowIds)
+      } else {
+        for (const rowId of staleRowIds) {
+          loadDetails(rowId)
+        }
+      }
     }
   }, [
+    clearLoadedRevisions,
     closedWindowRevision,
     commanderScopeSignature,
     isOptimisticPlan,
     isPlanning,
     loadDetails,
+    loadDetailsBatch,
     plan,
     rowViewById,
     telemetryRevision,

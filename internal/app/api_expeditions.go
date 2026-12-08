@@ -483,3 +483,14 @@ func (app *App) GetWaypointDetails(rowID int64) (expedition.WaypointDetails, err
 	}
 	return expedition.Details(app.db, rowID, app.expeditionProjections())
 }
+
+// GetWaypointDetailsBatch returns expandable drawer payloads for multiple
+// eligible waypoints of expeditionID in a single batched pass.
+func (app *App) GetWaypointDetailsBatch(expeditionID int64, rowIDs []int64) ([]expedition.WaypointDetails, error) {
+	app.dbMu.RLock()
+	defer app.dbMu.RUnlock()
+	if readyError := app.ready(); readyError != nil {
+		return nil, readyError
+	}
+	return expedition.DetailsForRows(app.db, expeditionID, rowIDs, app.expeditionProjections())
+}
