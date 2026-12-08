@@ -203,8 +203,10 @@ func spanshJumpUndoLabel(beforeSnapshot expedition.Snapshot) string {
 	return "Log Carrier Jump"
 }
 
-// CompleteSpanshCarrierJump advances an active Spansh carrier route by one hop
-// (or completes carrier arrival on the final hop) under a single session undo entry.
+// CompleteSpanshCarrierJump advances an active Spansh carrier route by one hop, or
+// on the final hop marks the target FC stop arrived when the plotted destination
+// matches the stop (or closes the route without marking arrival when the destination
+// was overridden), under a single session undo entry.
 func (app *App) CompleteSpanshCarrierJump(expeditionID int64) (*ActiveCarrierRouteState, error) {
 	var (
 		nextState    *ActiveCarrierRouteState

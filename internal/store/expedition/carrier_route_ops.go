@@ -241,9 +241,11 @@ func SwitchRouteStateToManual(state ActiveCarrierRouteState) ActiveCarrierRouteS
 	return state
 }
 
-// CompleteSpanshJumpTx advances an active Spansh carrier route by one hop (or
-// completes waypoint arrival on the final hop), recording jump telemetry and
-// recalculating remaining hop tritium costs atomically in a single transaction.
+// CompleteSpanshJumpTx advances an active Spansh carrier route by one hop, or on
+// the final hop marks the target FC stop arrived when the plotted destination
+// matches the stop (or closes the route without marking arrival when overridden),
+// while recording jump telemetry and recalculating remaining hop tritium costs
+// atomically in a single transaction.
 func CompleteSpanshJumpTx(dbConn *sql.DB, expeditionID int64) (nextState *ActiveCarrierRouteState, applied bool, recordedJump bool, err error) {
 	txError := db.WithTx(dbConn, func(transaction *sql.Tx) error {
 		rawState, routeError := GetActiveCarrierRoute(transaction, expeditionID)

@@ -48,8 +48,10 @@ interface PendingModeDeletion {
 
 /**
  * FlightModesSection renders the list of configured flight modes with color
- * pickers, a form to create custom flight modes, and a usage-aware confirmation
- * dialog before deleting a custom mode.
+ * pickers, a form to create custom flight modes, a usage-aware confirmation
+ * dialog before deleting any flight mode (built-in or custom) while at least
+ * one mode remains, and a confirmation dialog for restoring built-in defaults
+ * (Restore Defaults).
  */
 export function FlightModesSection({
   modesState,

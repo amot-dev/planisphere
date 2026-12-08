@@ -71,7 +71,7 @@ func CaptureSnapshot(queryer db.Queryer, expeditionID int64) (Snapshot, error) {
 
 // RestoreSnapshotTx diff-restores target inside a single transaction, carrying
 // over newly resolved coordinates and GEC POI names on unchanged system names,
-// remapping missing commander profile IDs and deleted custom mode IDs, and
+// remapping missing commander profile IDs and deleted flight mode IDs, and
 // re-evaluating live arrivals when the restored expedition is active.
 func RestoreSnapshotTx(dbConn *sql.DB, target Snapshot) (RestoreOutcome, error) {
 	var outcome RestoreOutcome

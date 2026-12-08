@@ -139,7 +139,7 @@ func SuggestedRegionID(rows []Row, startIndex int) int {
 	return 0
 }
 
-// InsertRow adds a row after afterRowID (InsertAtEnd or InsertAtTop for the ends).
+// InsertRow adds a row after afterRowID (InsertAtEnd or InsertAtTop for the ends); RowRegion with regionID 0 or unknown auto-selects SuggestedRegionID (falling back to InnerOrionSpurID).
 func InsertRow(transaction *sql.Tx, expeditionID, afterRowID int64, rowType string, regionID int) (Row, error) {
 	if rowType != RowWaypoint && rowType != RowRegion {
 		return Row{}, fmt.Errorf("invalid row type %q", rowType)

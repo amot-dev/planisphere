@@ -13,7 +13,7 @@ import type { RefreshAllOptions, SyncBootLifecycleState } from './syncEventRoute
 
 /**
  * reconcileModeFilter aligns the sidebar telemetry filter with the current
- * flight modes catalog, defaulting newly created custom modes to full
+ * flight modes catalog, defaulting newly added or restored modes to full
  * inclusion, dropping deleted modes, and preserving reference identity when no
  * effective selection changed.
  */

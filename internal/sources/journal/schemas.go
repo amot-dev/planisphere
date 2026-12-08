@@ -192,8 +192,8 @@ type ShipyardSwapEvent struct {
 	StoreShipID       int64  `json:"StoreShipID"`
 }
 
-// StatisticsEvent holds the subset of the lifetime Statistics we use for the
-// "before expedition" baseline.
+// StatisticsEvent holds lifetime Exploration, Exobiology, and FLEETCARRIER counters from
+// Statistics (decoded for Personal Carrier Operations; Time_Played and wipe checks parse raw_json).
 type StatisticsEvent struct {
 	Timestamp   string `json:"timestamp"`
 	Exploration struct {
