@@ -73,3 +73,14 @@ func (timeRangeCarto *TimeRangeCartographics) computeWithModeLoader(timeRange Ra
 		return engine.ComputeCartographics(timeRange, filter)
 	})
 }
+
+func (timeRangeCarto *TimeRangeCartographics) computeBatchWithModeLoader(
+	ranges []Range,
+	filter *Filter,
+	modeLoader replaystats.ModeLookupLoader,
+) ([]CartographicsMetrics, error) {
+	return computeTimeRangeDomainBatch(timeRangeCarto.database, timeRangeCarto.entries, ranges, filter, true, func(missingRanges []Range) ([]CartographicsMetrics, error) {
+		engine := replaystats.NewEngineWithSources(timeRangeCarto.database, nil, nil, modeLoader)
+		return engine.ComputeCartographicsBatch(missingRanges, filter)
+	})
+}

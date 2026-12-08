@@ -217,9 +217,13 @@ func TestDetailsBatchParityAndEffectiveStartFromRows(testingContext *testing.T) 
 		`{"timestamp":"2026-02-01T11:05:00Z","event":"ShipyardSwap","ShipType":"krait_phantom","ShipType_Localised":"Krait Phantom","ShipID":4}`,
 		`{"timestamp":"2026-02-01T11:10:00Z","event":"ShipyardSwap","ShipType":"anaconda","ShipType_Localised":"Anaconda","ShipID":2}`,
 		`{"timestamp":"2026-02-01T11:20:00Z","event":"FSDJump","StarSystem":"Gamma Swap","SystemAddress":4004,"StarPos":[620,0,0],"JumpDist":50.0}`,
+		`{"timestamp":"2026-02-01T11:22:00Z","event":"Scan","ScanType":"Detailed","StarSystem":"Gamma Swap","SystemAddress":4004,"BodyID":2,"BodyName":"Gamma Swap 2","PlanetClass":"Rocky body","MassEM":0.2,"WasDiscovered":false,"WasMapped":false,"WasFootfalled":false}`,
+		`{"timestamp":"2026-02-01T11:24:00Z","event":"ScanOrganic","ScanType":"Analyse","Genus":"Stratum","Species":"$Codex_Ent_Stratum_07_Name;","Species_Localised":"Stratum Tectonicas","WasLogged":false,"SystemAddress":4004,"Body":2}`,
 		`{"timestamp":"2026-02-01T11:25:00Z","event":"Scan","ScanType":"Detailed","StarSystem":"Gamma Swap","SystemAddress":4004,"BodyID":1,"BodyName":"Gamma Swap 1","PlanetClass":"Water world","MassEM":1.0,"WasDiscovered":false,"WasMapped":false}`,
 		`{"timestamp":"2026-02-01T11:50:00Z","event":"ShipyardSwap","ShipType":"cobramkiii","ShipType_Localised":"Cobra Mk III","ShipID":3}`,
 		`{"timestamp":"2026-02-01T12:00:00Z","event":"FSDJump","StarSystem":"Outpost Hop","SystemAddress":5001,"StarPos":[640,0,0],"JumpDist":20.0}`,
+		`{"timestamp":"2026-02-01T12:05:00Z","event":"SAAScanComplete","BodyName":"Gamma Swap 1","BodyID":1,"SystemAddress":4004,"ProbesUsed":4,"EfficiencyTarget":6}`,
+		`{"timestamp":"2026-02-01T12:10:00Z","event":"SellOrganicData","MarketID":901,"BioData":[{"Species":"$Codex_Ent_Stratum_07_Name;","Species_Localised":"Stratum Tectonicas","Value":19010800,"Bonus":76043200}]}`,
 	)
 	if _, reevalError := expedition.ReevaluateTx(databaseConnection, expeditionRecord.ID); reevalError != nil {
 		testingContext.Fatalf("ReevaluateTx: %v", reevalError)

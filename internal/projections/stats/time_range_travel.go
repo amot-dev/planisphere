@@ -77,3 +77,14 @@ func (timeRangeTravel *TimeRangeTravel) computeWithModeLoader(timeRange Range, f
 		return engine.ComputeTravel(timeRange, filter)
 	})
 }
+
+func (timeRangeTravel *TimeRangeTravel) computeBatchWithModeLoader(
+	ranges []Range,
+	filter *Filter,
+	modeLoader replaystats.ModeLookupLoader,
+) ([]TravelMetrics, error) {
+	return computeTimeRangeDomainBatch(timeRangeTravel.database, timeRangeTravel.entries, ranges, filter, false, func(missingRanges []Range) ([]TravelMetrics, error) {
+		engine := replaystats.NewEngineWithSources(timeRangeTravel.database, nil, timeRangeTravel.recoveredJumps, modeLoader)
+		return engine.ComputeTravelBatch(missingRanges, filter)
+	})
+}

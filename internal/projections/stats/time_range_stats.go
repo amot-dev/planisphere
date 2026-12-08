@@ -226,6 +226,93 @@ func (timeRangeStats *TimeRangeStats) Compute(timeRange Range, filter *Filter) (
 	}, nil
 }
 
+// ComputeBatch returns merged metrics and realization breakdowns aligned 1:1
+// with ranges, loading only cache-missed windows per section in a single pass.
+func (timeRangeStats *TimeRangeStats) ComputeBatch(ranges []Range, filter *Filter) ([]TelemetrySummary, error) {
+	if len(ranges) == 0 {
+		return []TelemetrySummary{}, nil
+	}
+	modeLoader := timeRangeStats.modeLoader
+	if filter != nil && filter.Enabled {
+		modeLoader = memoizeModeLookupLoader(modeLoader)
+	}
+	travelBatch, travelError := timeRangeStats.travel.computeBatchWithModeLoader(ranges, filter, modeLoader)
+	if travelError != nil {
+		return nil, travelError
+	}
+	cartoBatch, cartoError := timeRangeStats.cartographics.computeBatchWithModeLoader(ranges, filter, modeLoader)
+	if cartoError != nil {
+		return nil, cartoError
+	}
+	exobiologyBatch, exobiologyError := timeRangeStats.exobiology.computeBatchWithModeLoader(ranges, filter, modeLoader)
+	if exobiologyError != nil {
+		return nil, exobiologyError
+	}
+	realizationBatch, realizationError := timeRangeStats.realization.computeBatchWithModeLoader(ranges, filter, modeLoader)
+	if realizationError != nil {
+		return nil, realizationError
+	}
+
+	summaries := make([]TelemetrySummary, len(ranges))
+	for index := range ranges {
+		var combinedMetrics Metrics
+		travelBatch[index].ApplyTo(&combinedMetrics)
+		cartoBatch[index].ApplyTo(&combinedMetrics)
+		exobiologyBatch[index].ApplyTo(&combinedMetrics)
+		summaries[index] = TelemetrySummary{
+			Metrics:     combinedMetrics,
+			Realization: realizationBatch[index],
+		}
+	}
+	return summaries, nil
+}
+
+func computeTimeRangeDomainBatch[V any](
+	database *sql.DB,
+	entries *projection.KeyedCache[string, V],
+	ranges []Range,
+	filter *Filter,
+	discoveryDomain bool,
+	computeMissing func([]Range) ([]V, error),
+) ([]V, error) {
+	if len(ranges) == 0 {
+		return []V{}, nil
+	}
+	if database == nil {
+		return make([]V, len(ranges)), nil
+	}
+	keys := make([]string, len(ranges))
+	rangeByKey := make(map[string]Range, len(ranges))
+	for index, timeRange := range ranges {
+		cacheKey := buildModeDomainStatsKey(timeRange, filter, discoveryDomain)
+		keys[index] = cacheKey
+		rangeByKey[cacheKey] = timeRange
+	}
+	resolvedByKey, loadError := entries.GetManyOrLoad(keys, func(missingKeys []string) (map[string]V, error) {
+		missingRanges := make([]Range, len(missingKeys))
+		for index, missingKey := range missingKeys {
+			missingRanges[index] = rangeByKey[missingKey]
+		}
+		computedValues, computeError := computeMissing(missingRanges)
+		if computeError != nil {
+			return nil, computeError
+		}
+		loadedEntries := make(map[string]V, len(missingKeys))
+		for index, missingKey := range missingKeys {
+			loadedEntries[missingKey] = computedValues[index]
+		}
+		return loadedEntries, nil
+	})
+	if loadError != nil {
+		return nil, loadError
+	}
+	results := make([]V, len(ranges))
+	for index, cacheKey := range keys {
+		results[index] = resolvedByKey[cacheKey]
+	}
+	return results, nil
+}
+
 func memoizeModeLookupLoader(baseLoader replaystats.ModeLookupLoader) replaystats.ModeLookupLoader {
 	if baseLoader == nil {
 		return nil

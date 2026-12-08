@@ -147,11 +147,35 @@ func buildOriginBaselineDetails(
 	return &originDetails, preloadedSessions, hasPreloadedSessions, nil
 }
 
+func populateBatchWindowTelemetry(
+	expeditionProjections *Projections,
+	legRanges []replaystats.Range,
+	scope replay.ProfileScope,
+	rowDetails []WaypointDetails,
+) error {
+	if len(legRanges) == 0 {
+		return nil
+	}
+	var filter *replaystats.Filter
+	if !scope.IsAllEnabled() {
+		filter = &replaystats.Filter{Scope: scope}
+	}
+	summaries, computeError := expeditionProjections.TimeRangeStats.ComputeBatch(legRanges, filter)
+	if computeError != nil {
+		return computeError
+	}
+	for index := range summaries {
+		rowDetails[index].Metrics = summaries[index].Metrics
+		rowDetails[index].Realization = summaries[index].Realization
+	}
+	return nil
+}
+
 // DetailsBatch computes the origin baseline (when Waypoint #1 is visited) and
 // ordered leg details (visited non-origin waypoints plus any eligible active
 // current leg) directly from planView without re-querying expedition or row
-// tables, batching ship timeline, jump timestamp, and play-session lookups
-// across all legs.
+// tables, batching time-range telemetry, ship timeline, jump timestamp, and
+// play-session lookups across all legs.
 func DetailsBatch(dbConn *sql.DB, planView PlanView, expeditionProjections *Projections) (*WaypointDetails, []WaypointDetails, error) {
 	if validationError := validateDetailsProjections(expeditionProjections); validationError != nil {
 		return nil, nil, validationError
@@ -184,11 +208,11 @@ func DetailsBatch(dbConn *sql.DB, planView PlanView, expeditionProjections *Proj
 		}
 		waypointDetails := WaypointDetails{RowID: targetRow.ID, Number: waypointNumber, ShipsUsed: []string{}}
 		legRange := populateLegWindowBounds(planView.Expedition, targetRow, precedingRow, &waypointDetails)
-		if telemetryError := populateWindowTelemetry(expeditionProjections, legRange, expScope, &waypointDetails); telemetryError != nil {
-			return nil, nil, telemetryError
-		}
 		rowDetails = append(rowDetails, waypointDetails)
 		legRanges = append(legRanges, legRange)
+	}
+	if telemetryError := populateBatchWindowTelemetry(expeditionProjections, legRanges, expScope, rowDetails); telemetryError != nil {
+		return nil, nil, telemetryError
 	}
 	originBaseline, preloadedSessions, hasPreloadedSessions, originError := buildOriginBaselineDetails(
 		dbConn, planView.Expedition, originRow, rowDetails, expScope, expeditionProjections,

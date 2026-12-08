@@ -88,3 +88,14 @@ func (timeRangeReal *TimeRangeRealization) computeWithModeLoader(timeRange Range
 		return engine.ComputeRealization(timeRange, filter)
 	})
 }
+
+func (timeRangeReal *TimeRangeRealization) computeBatchWithModeLoader(
+	ranges []Range,
+	filter *Filter,
+	modeLoader replaystats.ModeLookupLoader,
+) ([]RealizationBreakdown, error) {
+	return computeTimeRangeDomainBatch(timeRangeReal.database, timeRangeReal.entries, ranges, filter, true, func(missingRanges []Range) ([]RealizationBreakdown, error) {
+		engine := replaystats.NewEngineWithSources(timeRangeReal.database, timeRangeReal.salesLedger, nil, modeLoader)
+		return engine.ComputeRealizationBatch(missingRanges, filter)
+	})
+}

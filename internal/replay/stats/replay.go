@@ -77,6 +77,7 @@ type computeAccumulator struct {
 	scans                   map[bodyKey]*journal.ScanEvent
 	chronologicalScans      map[bodyKey][]*journal.ScanEvent
 	missingScans            map[bodyKey]bool
+	lookupParentScan        func(bodyKey, string) *journal.ScanEvent
 	scannedBodies           map[bodyKey]bool
 	mappedBodies            map[bodyKey]bool
 }
@@ -306,9 +307,15 @@ func (accumulator *computeAccumulator) resolveParentScan(key bodyKey, timestamp 
 	if parentScan != nil || accumulator.missingScans[key] {
 		return parentScan, nil
 	}
-	lookedUpScan, lookupError := accumulator.engine.lookupScan(key, timestamp, accumulator.scope)
-	if lookupError != nil {
-		return nil, lookupError
+	var lookedUpScan *journal.ScanEvent
+	if accumulator.lookupParentScan != nil {
+		lookedUpScan = accumulator.lookupParentScan(key, timestamp)
+	} else {
+		var lookupError error
+		lookedUpScan, lookupError = accumulator.engine.lookupScan(key, timestamp, accumulator.scope)
+		if lookupError != nil {
+			return nil, lookupError
+		}
 	}
 	if lookedUpScan != nil {
 		accumulator.scans[key] = lookedUpScan

@@ -228,6 +228,12 @@ func PreloadSystemPopulationsForRowsScoped(queryer db.Queryer, loadedRows []Row,
 	return nil
 }
 
+// TimestampedPopulation records an observed system population at an arrival timestamp.
+type TimestampedPopulation struct {
+	Timestamp  string
+	Population int64
+}
+
 // LoadPopulationMapScoped batch-loads the latest known Population up to
 // untilTimestamp matching scope for systemAddresses.
 func LoadPopulationMapScoped(queryer db.Queryer, systemAddresses []int64, untilTimestamp string, scope ProfileScope) (map[int64]int64, error) {
@@ -247,6 +253,25 @@ func LoadPopulationMapScoped(queryer db.Queryer, systemAddresses []int64, untilT
 		}
 	}
 	return populations, nil
+}
+
+// LoadPopulationChangesBetweenScoped batch-loads chronological arrival Population
+// observations matching scope for systemAddresses after afterTimestamp and up to
+// untilTimestamp. Empty afterTimestamp or untilTimestamp leaves that bound open.
+func LoadPopulationChangesBetweenScoped(queryer db.Queryer, systemAddresses []int64, afterTimestamp, untilTimestamp string, scope ProfileScope) (map[int64][]TimestampedPopulation, error) {
+	changes := make(map[int64][]TimestampedPopulation)
+	if len(systemAddresses) == 0 {
+		return changes, nil
+	}
+	const chunkSize = 200
+	scopePredicate := scope.SQLPredicate("")
+	for startIndex := 0; startIndex < len(systemAddresses); startIndex += chunkSize {
+		endIndex := min(startIndex+chunkSize, len(systemAddresses))
+		if err := loadPopulationChangesChunk(queryer, systemAddresses[startIndex:endIndex], afterTimestamp, untilTimestamp, scopePredicate, changes); err != nil {
+			return nil, err
+		}
+	}
+	return changes, nil
 }
 
 func collectUnseenSystemAddresses(loadedRows []Row) []int64 {
@@ -315,6 +340,55 @@ func loadPopulationChunk(queryer db.Queryer, addressChunk []int64, untilTimestam
 	}
 	if iterationError := databaseRows.Err(); iterationError != nil {
 		return fmt.Errorf("iterate preloaded population rows: %w", iterationError)
+	}
+	return nil
+}
+
+func loadPopulationChangesChunk(queryer db.Queryer, addressChunk []int64, afterTimestamp, untilTimestamp, scopePredicate string, changes map[int64][]TimestampedPopulation) error {
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(addressChunk)), ",")
+	queryArgs := make([]any, 0, len(addressChunk)+2)
+	timeFilter := ""
+	if afterTimestamp != "" {
+		timeFilter += " AND timestamp > ?"
+		queryArgs = append(queryArgs, afterTimestamp)
+	}
+	if untilTimestamp != "" {
+		timeFilter += " AND timestamp <= ?"
+		queryArgs = append(queryArgs, untilTimestamp)
+	}
+	for _, address := range addressChunk {
+		queryArgs = append(queryArgs, address)
+	}
+	query := `SELECT system_address, timestamp, raw_json FROM journal_events
+		WHERE +event IN ('FSDJump', 'Location', 'CarrierJump')` + timeFilter + `
+		  AND ` + scopePredicate + ` AND system_address IN (` + placeholders + `)
+		ORDER BY timestamp ASC, id ASC`
+
+	databaseRows, queryError := queryer.Query(query, queryArgs...)
+	if queryError != nil {
+		return fmt.Errorf("load system population changes: %w", queryError)
+	}
+	defer databaseRows.Close()
+
+	var populationPayload struct {
+		Population int64 `json:"Population"`
+	}
+	for databaseRows.Next() {
+		var systemAddress int64
+		var timestamp, rawJSON string
+		if scanError := databaseRows.Scan(&systemAddress, &timestamp, &rawJSON); scanError != nil {
+			return fmt.Errorf("scan population change row: %w", scanError)
+		}
+		populationPayload.Population = 0
+		if json.Unmarshal([]byte(rawJSON), &populationPayload) == nil {
+			changes[systemAddress] = append(changes[systemAddress], TimestampedPopulation{
+				Timestamp:  timestamp,
+				Population: populationPayload.Population,
+			})
+		}
+	}
+	if iterationError := databaseRows.Err(); iterationError != nil {
+		return fmt.Errorf("iterate population change rows: %w", iterationError)
 	}
 	return nil
 }

@@ -84,3 +84,14 @@ func (timeRangeExo *TimeRangeExobiology) computeWithModeLoader(timeRange Range, 
 		return engine.ComputeExobiology(timeRange, filter)
 	})
 }
+
+func (timeRangeExo *TimeRangeExobiology) computeBatchWithModeLoader(
+	ranges []Range,
+	filter *Filter,
+	modeLoader replaystats.ModeLookupLoader,
+) ([]ExobiologyMetrics, error) {
+	return computeTimeRangeDomainBatch(timeRangeExo.database, timeRangeExo.entries, ranges, filter, true, func(missingRanges []Range) ([]ExobiologyMetrics, error) {
+		engine := replaystats.NewEngineWithSources(timeRangeExo.database, timeRangeExo.salesLedger, nil, modeLoader)
+		return engine.ComputeExobiologyBatch(missingRanges, filter)
+	})
+}
